@@ -50,7 +50,7 @@ TOOL_BUDGET = 24000      # chars of tool output per turn before collapsing
 CONTEXT_WINDOW = 262144   # Strata serves 262K context
 STATS = {"compactions": 0}
 ANSWER_BUF: list[str] = []   # final-answer stream chunks (rendered in box)
-LIVE_STREAM = True           # one-shot streams live; REPL buffers for box
+LIVE_STREAM = True           # stream tokens live (REPL and one-shot)
 
 SUPPORTS_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
 
@@ -182,12 +182,15 @@ def status_line(model: str, usage: dict, steps: int, elapsed: float) -> str:
     return _cb(234, "#202020", line, bg=True)
 
 
-def _render_box(text: str) -> str:
-    """Hermes HORIZONTALS panel: title rule + body + bottom rule."""
+def _rule_top() -> str:
+    """Hermes HORIZONTALS panel: opening title rule (printed before streaming)."""
     w = shutil.get_terminal_size().columns
-    top = cbr("──") + cw(" ARGUS ") + cbr("─" * max(0, w - 9))
-    bot = cbr("─" * w)
-    return "\n".join((top, cg(text), bot))
+    return cbr("──") + cw(" ARGUS ") + cbr("─" * max(0, w - 9))
+
+
+def _rule_bottom() -> str:
+    w = shutil.get_terminal_size().columns
+    return cbr("─" * w)
 
 
 def banner(model: str, base: str) -> str:
@@ -335,6 +338,7 @@ def _parse_stream(resp):
     content_parts: list[str] = []
     tc: dict[int, dict] = {}
     usage = None
+    thinking = False
     for raw in resp:
         line = raw.decode("utf-8", "replace").strip()
         if not line.startswith("data:"):
@@ -350,10 +354,19 @@ def _parse_stream(resp):
             usage = chunk["usage"]
         for ch in chunk.get("choices", []):
             d = ch.get("delta") or {}
+            if d.get("reasoning_content") and LIVE_STREAM:
+                if not thinking:
+                    thinking = True
+                    sys.stdout.write(cg("  » thinking "))
+                sys.stdout.write(cg(d["reasoning_content"]))
+                sys.stdout.flush()
             if d.get("content"):
                 content_parts.append(d["content"])
                 ANSWER_BUF.append(d["content"])
                 if LIVE_STREAM:
+                    if thinking:
+                        thinking = False
+                        sys.stdout.write("\n")
                     sys.stdout.write(d["content"])
                     sys.stdout.flush()
             for t in d.get("tool_calls") or []:
@@ -715,6 +728,9 @@ def run_turn(base, key, model, messages, max_steps=MAX_STEPS, quiet=False,
              session_fh=None, think=False):
     usage = {"prompt_tokens": 0, "completion_tokens": 0}
     steps = 0
+    boxed = LIVE_STREAM and not quiet
+    if boxed:
+        print(_rule_top())
     while steps < max_steps:
         steps += 1
         if len(messages) >= COMPACT_THRESHOLD:
@@ -736,6 +752,8 @@ def run_turn(base, key, model, messages, max_steps=MAX_STEPS, quiet=False,
                 session_fh.write(json.dumps({"role": "assistant",
                                              "content": content}) + "\n")
                 session_fh.flush()
+            if boxed:
+                print(_rule_bottom())
             return content, steps, usage
         tc_list = []
         for tc in calls:
@@ -769,6 +787,8 @@ def run_turn(base, key, model, messages, max_steps=MAX_STEPS, quiet=False,
                 preview = result[:200].replace("\n", " ")
                 print(cg(f"     {preview}"))
         trim_turn_tools(messages)
+    if boxed:
+        print(_rule_bottom())
     return "(reached max steps without a final answer)", steps, usage
 
 
@@ -856,8 +876,6 @@ def main():
     ap.add_argument("--doctor", action="store_true",
                     help="run self-diagnostics and exit")
     args = ap.parse_args()
-    global LIVE_STREAM
-    LIVE_STREAM = bool(args.prompt)
 
     base, key, model = get_config(args)
     if args.doctor:
@@ -967,8 +985,6 @@ def main():
         if line in ("/quit", "/exit", "quit", "exit"):
             break
         answer, steps, usage, el = run(line)
-        if ANSWER_BUF:
-            print(_render_box("".join(ANSWER_BUF)))
         print(status_line(model, usage, steps, el))
     fh.close()
 
