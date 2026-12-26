@@ -91,6 +91,10 @@ def cg(s: str) -> str:  # body gray — tool previews, status, welcome
     return _cb(255, "#D3D3D3", s)
 
 
+def cth(s: str) -> str:  # thinking stream — darker than cg (#909090)
+    return _cb(245, "#909090", s)
+
+
 def cd(s: str) -> str:  # dim — meta lines (#6D6D6D)
     return _cb(242, "#6D6D6D", s)
 
@@ -102,10 +106,10 @@ def cbr(s: str) -> str:  # rules/borders (#B7B7B7)
 # ---------------------------------------------------------------- UI / branding
 
 _LOGO_GLYPHS = {
-    "A": ["     _    ", "    / \\   ", "   / _ \\  ", "  / ___ \\ ", " /_/   \\_\\"],
-    "R": [" _ __ __ _ ", "| '__/ _` |", "| | | (_| |", "|_|  \\__,_|"],
-    "G": ["  __ _ ", " / _` |", "| (_| |", " \\__,_|"],
-    "U": [" _   _ ", "| | | |", "| |_| |", " \\__,_|"],
+    "A": ["     _    ", "    / \\   ", "   / _ \\  ", "  / ___ \\ ", " /_/   \\_\\ "],
+    "R": [" ____  ", "|  _ \\ ", "| |_) |", "|  _ < ", "|_| \\_\\ "],
+    "G": ["  __ _ ", " / _` |", "| (_| |", " \\__, |", " |___/ "],
+    "U": [" _   _ ", "| | | |", "| |_| |", " \\___/ "],
     "S": [" ___ ", "/ __|", "\\__ \\", "|___/"],
 }
 
@@ -124,9 +128,10 @@ def _render(word: str) -> str:
     return "\n".join("  " + r for r in rows)
 
 
-EYE = ('   .-"""-.   \n'
-       '  ( o  o )   \n'
-       "   '-..-'   \n")
+EYE = (' ╭─────────────────────╮\n'
+       ' │ ◉ ◉ ◉ ◉ ◉ ◉ ◉ ◉ ◉ ◉ │\n'
+       ' │ ● ● ● ● ● ● ● ● ● ● │\n'
+       ' ╰─────────────────────╯')
 
 LOGO = _render("ARGUS")
 
@@ -200,7 +205,7 @@ def banner(model: str, base: str) -> str:
     art = [l.rstrip() for l in (EYE + "\n" + LOGO).split("\n")]
     w = max(len(l) for l in art)
     lines = [cw("  " + l.center(w)) for l in art]
-    lines.append(cw("  ARGUS v0.3 — the all-seeing agent harness (stdlib only)"))
+    lines.append(cw("  ARGUS v0.3.3 — the all-seeing agent harness (stdlib only)"))
     lines.append(cd(f"  model={model}  endpoint={base}  "
                     f"skills={n_sk}  memory={n_mem} entries"))
     return "\n".join(lines)
@@ -240,14 +245,18 @@ def _clip_image():
 
 
 def _unclosed(s: str) -> bool:
-    """True when a line has unbalanced (){}[] or quotes — paste continuation."""
+    """True when a line has unbalanced (){}[] or quotes — paste continuation.
+
+    A quote only OPENS at string start, after whitespace, or after an
+    opening bracket — so contractions (don't, it's) never trigger it.
+    """
     stack, q = [], None
-    pairs = {")": "(", "]": "[", "}": "{"}
-    for ch in s:
+    pairs = {")": "(", "]": "[", "}:": "{"}
+    for i, ch in enumerate(s):
         if q:
             if ch == q:
                 q = None
-        elif ch in "\"'":
+        elif ch in "\"'" and (i == 0 or s[i - 1] in " \t([{"):
             q = ch
         elif ch in "([{":
             stack.append(ch)
@@ -357,8 +366,8 @@ def _parse_stream(resp):
             if d.get("reasoning_content") and LIVE_STREAM:
                 if not thinking:
                     thinking = True
-                    sys.stdout.write(cg("  » thinking "))
-                sys.stdout.write(cg(d["reasoning_content"]))
+                    sys.stdout.write(cth("  » thinking "))
+                sys.stdout.write(cth(d["reasoning_content"]))
                 sys.stdout.flush()
             if d.get("content"):
                 content_parts.append(d["content"])
@@ -367,7 +376,7 @@ def _parse_stream(resp):
                     if thinking:
                         thinking = False
                         sys.stdout.write("\n")
-                    sys.stdout.write(d["content"])
+                    sys.stdout.write(cw(d["content"]))
                     sys.stdout.flush()
             for t in d.get("tool_calls") or []:
                 i = t.get("index", 0)
@@ -977,10 +986,10 @@ def main():
             continue
         if line == "/help":
             print(cw("  [?] Available Commands"))
-            print("  /compact  compact older history\n"
-                  "  /copy     copy last answer to clipboard\n"
-                  "  /img      attach clipboard image (OCR if tesseract)\n"
-                  "  /quit     exit")
+            print(cg("  /compact  compact older history\n"
+                     "  /copy     copy last answer to clipboard\n"
+                     "  /img      attach clipboard image (OCR if tesseract)\n"
+                     "  /quit     exit"))
             continue
         if line in ("/quit", "/exit", "quit", "exit"):
             break
