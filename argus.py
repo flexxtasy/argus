@@ -19,6 +19,7 @@ Env:
 from __future__ import annotations
 
 import argparse
+import base64
 import io
 import json
 import os
@@ -205,7 +206,7 @@ def banner(model: str, base: str) -> str:
     art = [l.rstrip() for l in (EYE + "\n" + LOGO).split("\n")]
     w = max(len(l) for l in art)
     lines = [cw("  " + l.center(w)) for l in art]
-    lines.append(cw("  ARGUS v0.3.3 — the all-seeing agent harness (stdlib only)"))
+    lines.append(cw("  ARGUS v0.3.4 — the all-seeing agent harness (stdlib only)"))
     lines.append(cd(f"  model={model}  endpoint={base}  "
                     f"skills={n_sk}  memory={n_mem} entries"))
     return "\n".join(lines)
@@ -225,7 +226,12 @@ def _clip_copy(text: str) -> bool:
                                stderr=subprocess.DEVNULL)
             if p.returncode == 0:
                 return True
-    return False
+    # OSC 52 fallback (SSH/tmux): ask the terminal itself to set the
+    # clipboard — 52;c;<base64 of text>, BEL-terminated.
+    b64 = base64.b64encode(text.encode()).decode()
+    sys.stdout.write(f"\033]52;c;{b64}\a")
+    sys.stdout.flush()
+    return True
 
 
 def _clip_image():
@@ -242,6 +248,44 @@ def _clip_image():
             f.write_bytes(p.stdout)
             return f
     return None
+
+
+def _do_copy(msgs) -> bool:
+    """Copy the last assistant answer to the system clipboard."""
+    last = next((m["content"] for m in reversed(msgs)
+                 if m.get("role") == "assistant" and m.get("content")), "")
+    return _clip_copy(last)
+
+
+def _do_paste():
+    """Clipboard contents: Path when an image is attached (saved under
+    sessions/images), str when it is text, None when empty."""
+    img = _clip_image()
+    if img is not None:
+        return img
+    for args in (["wl-paste"], ["xclip", "-selection", "clipboard", "-o"]):
+        if not shutil.which(args[0]):
+            continue
+        p = subprocess.run(args, capture_output=True, text=True)
+        if p.returncode == 0 and p.stdout.strip():
+            return p.stdout
+    return None
+
+
+def _attach_image(f, msgs, fh):
+    """Append the '[pasted image saved to ...]' user note (OCR text added
+    when tesseract is around) and announce it. Shared by /img and the
+    Ctrl+V paste sentinel."""
+    note = f"[pasted image saved to {f}]"
+    if shutil.which("tesseract"):
+        p = subprocess.run(["tesseract", str(f), "-"],
+                           capture_output=True, text=True)
+        if p.stdout.strip():
+            note += "\nOCR:\n" + p.stdout.strip()[:1500]
+    msgs.append({"role": "user", "content": note})
+    fh.write(json.dumps(msgs[-1]) + "\n")
+    fh.flush()
+    print(cg(f"  image attached: {f}"))
 
 
 def _unclosed(s: str) -> bool:
@@ -938,6 +982,15 @@ def main():
     # REPL
     try:
         import readline  # noqa: F401  (history + line editing)
+        # Hermes-style keybindings: Ctrl+V / Ctrl+Y insert sentinels the
+        # input loop scans for, so paste/copy never need a slash command.
+        # GNU readline wants  "\C-v": "@@paste@@";  libedit wants  bind -s ^v @@paste@@
+        if getattr(readline, "backend", "readline") == "editline":
+            readline.parse_and_bind("bind -s ^v @@paste@@")
+            readline.parse_and_bind("bind -s ^y @@copy@@")
+        else:
+            readline.parse_and_bind('"\\C-v": "@@paste@@"')
+            readline.parse_and_bind('"\\C-y": "@@copy@@"')
     except ImportError:
         pass
     print(banner(model, base))
@@ -958,43 +1011,69 @@ def main():
         line = line.strip()
         if not line:
             continue
+        # Sentinel pass: keybinding tokens may sit ANYWHERE in the assembled
+        # line (continuation lines included). One pass only; replaced text
+        # is never re-scanned, so nothing double-processes.
+        copy_pending = False
+        for tok in ("@@copy@@", "/copy"):
+            if tok in line:
+                line = line.replace(tok, "").strip()
+                copy_pending = True
+                break
+        if "@@paste@@" in line:
+            v = _do_paste()
+            if v is None:
+                print(cd("  (clipboard is empty)"))
+                line = line.replace("@@paste@@", "")
+            elif isinstance(v, Path):
+                _attach_image(v, msgs, fh)
+                line = line.replace("@@paste@@", "").strip()
+            else:
+                line = line.replace("@@paste@@", v).strip()
+        if copy_pending and not line:
+            if _do_copy(msgs):
+                print("copied last answer to clipboard")
+            else:
+                print("clipboard copy failed (need wl-copy, xclip or OSC 52)")
+            continue
+        if not line:
+            continue
         if line == "/compact":
             did = compact(base, key, model, msgs)
             print("compacted older history" if did else "nothing to compact yet")
             continue
-        if line == "/copy":
-            last = next((m["content"] for m in reversed(msgs)
-                         if m.get("role") == "assistant" and m.get("content")), "")
-            print("copied last answer to clipboard" if _clip_copy(last)
-                  else "clipboard copy failed (need wl-copy or xclip)")
-            continue
         if line == "/img":
-            f = _clip_image()
-            if f is None:
+            v = _do_paste()
+            if v is None:
                 print("no image on clipboard — copy an image first")
-            else:
-                note = f"[pasted image saved to {f}]"
-                if shutil.which("tesseract"):
-                    p = subprocess.run(["tesseract", str(f), "-"],
-                                       capture_output=True, text=True)
-                    if p.stdout.strip():
-                        note += "\nOCR:\n" + p.stdout.strip()[:1500]
-                msgs.append({"role": "user", "content": note})
-                fh.write(json.dumps(msgs[-1]) + "\n")
-                fh.flush()
-                print(cg(f"  image attached: {f}"))
-            continue
+                continue
+            if isinstance(v, Path):
+                _attach_image(v, msgs, fh)
+                continue
+            line = v  # clipboard held text: send it as a normal message
         if line == "/help":
             print(cw("  [?] Available Commands"))
             print(cg("  /compact  compact older history\n"
                      "  /copy     copy last answer to clipboard\n"
                      "  /img      attach clipboard image (OCR if tesseract)\n"
                      "  /quit     exit"))
+            print(cd("  keys:  Ctrl+V paste (text or image) / "
+                     "Ctrl+Y copy last answer / Ctrl+C interrupt turn"))
             continue
         if line in ("/quit", "/exit", "quit", "exit"):
             break
-        answer, steps, usage, el = run(line)
-        print(status_line(model, usage, steps, el))
+        try:
+            answer, steps, usage, el = run(line)
+            print(status_line(model, usage, steps, el))
+        except KeyboardInterrupt:
+            print()
+            print(cd("  interrupted - session kept"))
+            continue
+        if copy_pending:
+            if _do_copy(msgs):
+                print("copied last answer to clipboard")
+            else:
+                print("clipboard copy failed (need wl-copy, xclip or OSC 52)")
     fh.close()
 
 
