@@ -49,8 +49,15 @@ COMPACT_KEEP = 12        # recent messages kept verbatim through compaction
 TOOL_BUDGET = 24000      # chars of tool output per turn before collapsing
 CONTEXT_WINDOW = 262144   # Strata serves 262K context
 STATS = {"compactions": 0}
+ANSWER_BUF: list[str] = []   # final-answer stream chunks (rendered in box)
+LIVE_STREAM = True           # one-shot streams live; REPL buffers for box
 
 SUPPORTS_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+# Sisyphus grayscale skin. Truecolor when COLORTERM advertises
+# truecolor/24bit, 256-color fallback otherwise.
+_TRUECOLOR = bool(re.search(r"truecolor|24bit",
+                            os.environ.get("COLORTERM", ""), re.I))
 
 
 def c(code: int, s: str) -> str:
@@ -61,16 +68,35 @@ def _paint(code: str, s: str) -> str:
     return f"\033[{code}m{s}\033[0m" if SUPPORTS_COLOR else s
 
 
-def cw(s: str) -> str:  # white — logo, prompt, emphasis
-    return _paint("1;37", s)
+def _cb(code256: int, hexcode: str, s: str, bg: bool = False,
+         bold: bool = False) -> str:
+    """Sisyphus grayscale painter: 38;2;r;g;b truecolor when available,
+    closest 256-color code otherwise. bg=True paints the background."""
+    if not SUPPORTS_COLOR:
+        return s
+    if _TRUECOLOR:
+        h = hexcode.lstrip("#")
+        rgb = ";".join(str(int(h[i:i + 2], 16)) for i in (0, 2, 4))
+        pre = f"{'1;' if bold else ''}{'48' if bg else '38'};2;{rgb}"
+        return f"\033[{pre}m{s}\033[0m"
+    code = f"{48 if bg else 38};5;{code256}"
+    return f"\033[{'1;' if bold else ''}{code}m{s}\033[0m"
 
 
-def cg(s: str) -> str:  # gray — tool previews, status
-    return _paint("90", s)
+def cw(s: str) -> str:  # strong — logo, prompt, box title (bold #F5F5F5)
+    return _cb(255, "#F5F5F5", s, bold=True)
 
 
-def cd(s: str) -> str:  # dim — meta lines
-    return _paint("2;37", s)
+def cg(s: str) -> str:  # body gray — tool previews, status, welcome
+    return _cb(255, "#D3D3D3", s)
+
+
+def cd(s: str) -> str:  # dim — meta lines (#6D6D6D)
+    return _cb(242, "#6D6D6D", s)
+
+
+def cbr(s: str) -> str:  # rules/borders (#B7B7B7)
+    return _cb(250, "#B7B7B7", s)
 
 
 # ---------------------------------------------------------------- UI / branding
@@ -111,16 +137,57 @@ def bar(frac: float, width: int = 20) -> str:
     return "█" * n + "░" * (width - n)
 
 
+def _ladder(pct: float) -> tuple[int, str]:
+    """Threshold ladder for bar colors: <50 good, <80 warn, <95 bad, else crit."""
+    if pct < 50:
+        return 250, "#B7B7B7"
+    if pct < 80:
+        return 252, "#D3D3D3"
+    if pct < 95:
+        return 254, "#E7E7E7"
+    return 255, "#F5F5F5"
+
+
 def status_line(model: str, usage: dict, steps: int, elapsed: float) -> str:
-    """Hermes-style status: ctx fill, accuracy degradation, tok/s, steps."""
+    """Hermes-style status line: ☤ model │ ctx │ acc │ tok/s │ steps │ ⏲ time.
+
+    Segments join with ' │ ' at width >= 76, else ' · '. The whole line sits
+    on a #202020 bar; ctx/acc bars follow the _ladder threshold colors.
+    """
     fill = usage["prompt_tokens"] / CONTEXT_WINDOW
     acc = max(40, round(100 - 30 * fill - 4 * STATS["compactions"]))
     tps = (usage["completion_tokens"] / elapsed) if elapsed > 0.1 else 0.0
     win = f"{CONTEXT_WINDOW / 1000:.0f}K"
     used = f"{usage['prompt_tokens'] / 1000:.1f}K"
-    return (f" {model}  ctx {bar(fill)} {used}/{win}  "
-            f"acc {bar(acc / 100, 10)} {acc}%  "
-            f"{tps:.1f} tok/s  steps={steps}")
+    pct = fill * 100.0
+
+    def painted_bar(frac: float, width: int) -> str:
+        code, hx = _ladder(frac * 100.0)
+        return _cb(code, hx, bar(frac, width))
+
+    w = shutil.get_terminal_size().columns
+    sep = " │ " if w >= 76 else " · "
+    segs = [
+        cw(f"☤ {model}"),
+        cd(f"ctx {used}/{win}") + " " + painted_bar(fill, 20)
+        + " " + cd(f"{pct:.1f}%"),
+        cd("acc ") + painted_bar(acc / 100.0, 10) + cd(f" {acc}%"),
+        cd(f"↑ {tps:.1f} tok/s"),
+        cd(f"steps={steps}"),
+        cd(f"⏲ {elapsed:.1f}s"),
+    ]
+    line = sep.join(segs)
+    plain = len(re.sub(r"\x1b\[[0-9;]*m", "", line))
+    line += " " * max(0, w - plain)
+    return _cb(234, "#202020", line, bg=True)
+
+
+def _render_box(text: str) -> str:
+    """Hermes HORIZONTALS panel: title rule + body + bottom rule."""
+    w = shutil.get_terminal_size().columns
+    top = cbr("──") + cw(" ARGUS ") + cbr("─" * max(0, w - 9))
+    bot = cbr("─" * w)
+    return "\n".join((top, cg(text), bot))
 
 
 def banner(model: str, base: str) -> str:
@@ -233,6 +300,7 @@ def _post(base: str, key: str, payload: dict):
 def chat(base: str, key: str, model: str, messages: list, tools: list,
          stream: bool = True, think: bool = False):
     """One completion call. Returns (content, tool_calls, usage)."""
+    ANSWER_BUF.clear()
     payload: dict = {"model": model, "messages": messages, "stream": stream}
     if tools:
         payload["tools"] = tools
@@ -284,8 +352,10 @@ def _parse_stream(resp):
             d = ch.get("delta") or {}
             if d.get("content"):
                 content_parts.append(d["content"])
-                sys.stdout.write(d["content"])
-                sys.stdout.flush()
+                ANSWER_BUF.append(d["content"])
+                if LIVE_STREAM:
+                    sys.stdout.write(d["content"])
+                    sys.stdout.flush()
             for t in d.get("tool_calls") or []:
                 i = t.get("index", 0)
                 e = tc.setdefault(i, {"id": "", "name": "", "args": ""})
@@ -296,7 +366,8 @@ def _parse_stream(resp):
                     e["name"] = fn["name"]
                 if fn.get("arguments"):
                     e["args"] += fn["arguments"]
-    sys.stdout.write("\n")
+    if LIVE_STREAM:
+        sys.stdout.write("\n")
     calls = [{"id": e["id"] or f"call_{i}", "name": e["name"], "args": e["args"]}
              for i, e in sorted(tc.items()) if e["name"]]
     return "".join(content_parts), calls, usage
@@ -648,7 +719,7 @@ def run_turn(base, key, model, messages, max_steps=MAX_STEPS, quiet=False,
         steps += 1
         if len(messages) >= COMPACT_THRESHOLD:
             if compact(base, key, model, messages) and not quiet:
-                print(c(90, "  [compacted older history to keep tokens lean]"))
+                print(cg("  [compacted older history to keep tokens lean]"))
         sysmsg = {"role": "system", "content": system_prompt()}
         if messages and messages[0].get("role") == "system":
             messages[0] = sysmsg
@@ -696,7 +767,7 @@ def run_turn(base, key, model, messages, max_steps=MAX_STEPS, quiet=False,
                 session_fh.flush()
             if not quiet:
                 preview = result[:200].replace("\n", " ")
-                print(c(90, f"     {preview}"))
+                print(cg(f"     {preview}"))
         trim_turn_tools(messages)
     return "(reached max steps without a final answer)", steps, usage
 
@@ -785,6 +856,8 @@ def main():
     ap.add_argument("--doctor", action="store_true",
                     help="run self-diagnostics and exit")
     args = ap.parse_args()
+    global LIVE_STREAM
+    LIVE_STREAM = bool(args.prompt)
 
     base, key, model = get_config(args)
     if args.doctor:
@@ -832,7 +905,7 @@ def main():
             print(json.dumps({"answer": answer, "steps": steps,
                               "session": str(sess), "usage": usage}))
         else:
-            print(cg("\n" + status_line(model, usage, steps, el)))
+            print("\n" + status_line(model, usage, steps, el))
         return
 
     # REPL
@@ -842,9 +915,10 @@ def main():
         pass
     print(banner(model, base))
     print(cd(f"  session: {sess}   (/quit to exit, /compact to compact now)"))
+    print(cg("Welcome to Argus! Type your message or /help for commands."))
     while True:
         try:
-            line = input(cw("argus> "))
+            line = input(cw("❯ "))
         except (EOFError, KeyboardInterrupt):
             print()
             break
@@ -884,6 +958,7 @@ def main():
                 print(cg(f"  image attached: {f}"))
             continue
         if line == "/help":
+            print(cw("  [?] Available Commands"))
             print("  /compact  compact older history\n"
                   "  /copy     copy last answer to clipboard\n"
                   "  /img      attach clipboard image (OCR if tesseract)\n"
@@ -892,7 +967,9 @@ def main():
         if line in ("/quit", "/exit", "quit", "exit"):
             break
         answer, steps, usage, el = run(line)
-        print(cg(status_line(model, usage, steps, el)))
+        if ANSWER_BUF:
+            print(_render_box("".join(ANSWER_BUF)))
+        print(status_line(model, usage, steps, el))
     fh.close()
 
 
