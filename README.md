@@ -36,6 +36,7 @@ exactly three things:
     python3 argus.py                                              # REPL
     python3 argus.py --continue                                  # resume
     python3 argus.py --json "what is 17*23?"                     # scripting
+    python3 argus.py --doctor                                    # self-diagnostics
 
 ## Configuration (env vars, all optional)
 
@@ -48,7 +49,8 @@ exactly three things:
 
 ## Tools
 
-shell · read_file · write_file · search (ripgrep/grep) · load_skill · remember
+shell · read_file · write_file · search (ripgrep/grep) · load_skill · remember ·
+run_python (persistent Python kernel — batch 3+ checks in ONE call) · search_history
 
 ## Skills
 
@@ -61,11 +63,21 @@ Markdown playbooks under `skills/`, indexed automatically:
 
 Add one: drop `skills/<name>.md` with a `description:` frontmatter line. Done.
 
-## Roadmap (v0.2+)
+## Shipped in v0.2 (2026-12-25) — pulled from the old Lyla harness
 
-- search_history: grep across past session JSONL files
-- context compaction: summarize middle turns when a session gets long
+- run_python: persistent Python kernel with sh/read/grep/remember helpers —
+  batch 3+ related checks in ONE call (Lyla's execute_code, made stateful)
+- search_history over sessions/*.jsonl
+- auto-compaction at 36 messages, fold-in summaries (Lyla's _compact_history)
+- per-turn tool-output budget 24K chars, collapse-oldest-first (Lyla's
+  _trim_current_turn lesson — stops front-truncation eating the system prompt)
+- --doctor self-diagnostics (endpoint/key/skills/memory/sessions)
+- --think reasoning toggle for hard NCL rounds
+
+## Roadmap (v0.3+)
+
 - approval mode for destructive shell commands
+- proactive watches: state-change-only alerts (Lyla watch/checkin pattern)
 - TUI niceties (rich-based rendering) as an optional dep
 
 ## Resume bullets

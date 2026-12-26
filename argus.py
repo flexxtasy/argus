@@ -19,9 +19,11 @@ Env:
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -42,6 +44,9 @@ SHELL_TIMEOUT = 120
 MAX_STEPS = 30
 MEMORY_MAX_LINES = 200
 MEMORY_KEEP_LINES = 150
+COMPACT_THRESHOLD = 36   # messages before auto-compaction kicks in
+COMPACT_KEEP = 12        # recent messages kept verbatim through compaction
+TOOL_BUDGET = 24000      # chars of tool output per turn before collapsing
 
 SUPPORTS_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
 
@@ -95,11 +100,13 @@ def _post(base: str, key: str, payload: dict):
 
 
 def chat(base: str, key: str, model: str, messages: list, tools: list,
-         stream: bool = True):
+         stream: bool = True, think: bool = False):
     """One completion call. Returns (content, tool_calls, usage)."""
     payload: dict = {"model": model, "messages": messages, "stream": stream}
     if tools:
         payload["tools"] = tools
+    if think:
+        payload["reasoning_effort"] = "high"
     if stream:
         payload["stream_options"] = {"include_usage": True}
 
@@ -261,8 +268,76 @@ def t_remember(a: dict) -> str:
     return "remembered"
 
 
+PY_NS: dict = {}
+
+
+def _py_init():
+    """Pre-wire helpers into the persistent Python namespace (Lyla's
+    execute_code pattern: one call instead of many round-trips)."""
+    if PY_NS:
+        return
+
+    def sh(cmd, timeout=120):
+        p = subprocess.run(cmd, shell=True, capture_output=True, text=True,
+                           timeout=timeout)
+        out = (p.stdout or "") + (("\n[stderr]\n" + p.stderr) if p.stderr else "")
+        if p.returncode:
+            out = f"[exit {p.returncode}]\n" + out
+        return out or "(no output)"
+
+    def read(path, offset=1, limit=200):
+        return t_read({"path": str(path), "offset": offset, "limit": limit})
+
+    def grep(pattern, path=".", glob=None, limit=50):
+        return t_search({"pattern": pattern, "path": path, "glob": glob,
+                         "limit": limit})
+
+    def remember(text):
+        return t_remember({"text": text})
+
+    PY_NS.update({"sh": sh, "read": read, "grep": grep, "remember": remember})
+
+
+def t_python(a: dict) -> str:
+    _py_init()
+    code = a.get("code", "")
+    if not code.strip():
+        return "ERROR: no code provided"
+    buf = io.StringIO()
+    old = sys.stdout, sys.stderr
+    sys.stdout = sys.stderr = buf
+    err = None
+    try:
+        exec(code, PY_NS)
+    except Exception as e:
+        err = f"{type(e).__name__}: {e}"
+    finally:
+        sys.stdout, sys.stderr = old
+    out = buf.getvalue()
+    if err:
+        out += f"\n[error] {err}\n"
+    return trunc(out or "(no output)")
+
+
+def t_hist(a: dict) -> str:
+    pat = a.get("pattern", "")
+    if not pat:
+        return "ERROR: no pattern given"
+    limit = min(int(a.get("limit") or 20), 100)
+    q = shlex.quote(pat)
+    rg = shutil.which("rg")
+    if rg:
+        cmd = (f"{rg} -n --no-heading --max-columns 160 {q} {SESSIONS_DIR}"
+               f" | head -n {limit}")
+    else:
+        cmd = f"grep -rn {q} {SESSIONS_DIR} | head -n {limit}"
+    p = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+    return trunc((p.stdout or "") + (p.stderr or "") or "(no matches)")
+
+
 DISPATCH = {"shell": t_shell, "read_file": t_read, "write_file": t_write,
-            "search": t_search, "load_skill": t_skill, "remember": t_remember}
+            "search": t_search, "load_skill": t_skill, "remember": t_remember,
+            "run_python": t_python, "search_history": t_hist}
 
 
 def _schema(name, desc, props, required):
@@ -297,6 +372,16 @@ TOOLS = [
             "preferences). Keep it short; it is re-injected every turn.",
             {"text": {"type": "string"}},
             ["text"]),
+    _schema("run_python", "Run Python with helpers pre-wired: sh(cmd,timeout=120), "
+            "read(path,offset=1,limit=200), grep(pattern,path='.',glob=None,limit=50), "
+            "remember(text). Variables persist across calls this session. PREFER this "
+            "for 3+ related checks — one call beats many round-trips.",
+            {"code": {"type": "string"}},
+            ["code"]),
+    _schema("search_history", "Grep past session transcripts (sessions/*.jsonl) for "
+            "a pattern. Use to recall earlier decisions or facts.",
+            {"pattern": {"type": "string"}, "limit": {"type": "integer"}},
+            ["pattern"]),
 ]
 
 
@@ -339,7 +424,11 @@ Rules:
 never invent results.
 - Plain text only: no markdown headers, no **bold**, no code fences. Use \
 indentation and blank lines.
-- Batch: prefer ONE shell call chaining commands (&&, ;) over many round-trips.
+- Batch: prefer ONE run_python call (helpers sh/read/grep/remember) for 3+
+  related checks, or ONE shell call chaining commands (&&, ;) — never many
+  round-trips.
+- If you say you wrote or changed a file, you must have actually called the
+  tool this turn. A claim about a write is a claim about a tool call.
 - Tool output is truncated head+tail at 4000 chars. If you need the middle, \
 rerun with a narrower filter.
 - When a task matches a skill below, call load_skill FIRST.
@@ -363,20 +452,78 @@ def system_prompt(extra: str = "") -> str:
     return "\n\n".join(parts)
 
 
+TOOL_PLACEHOLDER = "[earlier tool output — used, collapsed to keep this turn in budget]"
+
+
+def trim_turn_tools(messages):
+    """Collapse oldest tool outputs within the current turn once they exceed
+    TOOL_BUDGET chars (Lyla's _trim_current_turn lesson: an unbounded tool-heavy
+    turn gets front-truncated, eating the system prompt)."""
+    last_user = max((i for i, m in enumerate(messages)
+                     if m.get("role") == "user"), default=0)
+    tool_msgs = [m for m in messages[last_user:] if m.get("role") == "tool"]
+    total = sum(len(str(m.get("content") or "")) for m in tool_msgs)
+    if total <= TOOL_BUDGET:
+        return
+    for m in tool_msgs:
+        if total <= TOOL_BUDGET:
+            break
+        content = str(m.get("content") or "")
+        if content == TOOL_PLACEHOLDER:
+            continue
+        total += len(TOOL_PLACEHOLDER) - len(content)
+        m["content"] = TOOL_PLACEHOLDER
+
+
+def compact(base, key, model, messages):
+    """Summarize older turns instead of dropping them (Lyla's
+    _compact_history). Previous summaries fold into the new one, so it can
+    repeat indefinitely without losing the earliest context."""
+    if len(messages) < COMPACT_THRESHOLD:
+        return False
+    keep = messages[-COMPACT_KEEP:]
+    while keep and keep[0].get("role") != "user":
+        keep.pop(0)
+    older = messages[1:len(messages) - len(keep)]
+    if len(older) < 6:
+        return False
+    convo = "\n".join(f"{m.get('role')}: {(m.get('content') or '')[:400]}"
+                      for m in older)
+    try:
+        summary, _, _ = chat(base, key, model, [
+            {"role": "system", "content":
+             "Summarize this agent-conversation fragment: keep decisions, facts, "
+             "paths, numbers, open loops. Max 200 words, plain text."},
+            {"role": "user", "content": convo}], [], stream=False)
+    except SystemExit:
+        return False
+    if not summary.strip():
+        return False
+    messages[:] = [messages[0],
+                   {"role": "user",
+                    "content": "[Summary of earlier turns, provided for context.]"},
+                   {"role": "assistant", "content": summary}] + keep
+    return True
+
+
 # ---------------------------------------------------------------- agent loop
 
 def run_turn(base, key, model, messages, max_steps=MAX_STEPS, quiet=False,
-             session_fh=None):
+             session_fh=None, think=False):
     usage = {"prompt_tokens": 0, "completion_tokens": 0}
     steps = 0
     while steps < max_steps:
         steps += 1
+        if len(messages) >= COMPACT_THRESHOLD:
+            if compact(base, key, model, messages) and not quiet:
+                print(c(90, "  [compacted older history to keep tokens lean]"))
         sysmsg = {"role": "system", "content": system_prompt()}
         if messages and messages[0].get("role") == "system":
             messages[0] = sysmsg
         else:
             messages.insert(0, sysmsg)
-        content, calls, u = chat(base, key, model, messages, TOOLS, stream=not quiet)
+        content, calls, u = chat(base, key, model, messages, TOOLS,
+                                 stream=not quiet, think=think)
         if u:
             usage["prompt_tokens"] += u.get("prompt_tokens", 0)
             usage["completion_tokens"] += u.get("completion_tokens", 0)
@@ -417,6 +564,7 @@ def run_turn(base, key, model, messages, max_steps=MAX_STEPS, quiet=False,
             if not quiet:
                 preview = result[:200].replace("\n", " ")
                 print(c(90, f"     {preview}"))
+        trim_turn_tools(messages)
     return "(reached max steps without a final answer)", steps, usage
 
 
@@ -440,6 +588,49 @@ def load_session(path: Path) -> list:
     return msgs
 
 
+def doctor(base, key, model):
+    """Self-diagnostics: the harness checks itself before you trust it."""
+    fails = 0
+    print(f"argus doctor — base={base} model={model}")
+    try:
+        req = urllib.request.Request(base + "/models",
+                                     headers={"Authorization": f"Bearer {key}"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            ids = [d["id"] for d in json.load(r)["data"]]
+        print(f"  PASS endpoint reachable — serving: {', '.join(ids[:3])}")
+    except Exception as e:
+        fails += 1
+        print(f"  FAIL endpoint: {e}")
+    if key:
+        print(f"  PASS api key present ({len(key)} chars)")
+    else:
+        fails += 1
+        print("  FAIL no api key (ARGUS_API_KEY or HERMES_CUSTOM_* in ~/.hermes/.env)")
+    skills = sorted(SKILLS_DIR.glob("*.md"))
+    bad = [f.stem for f in skills
+           if not re.search(r"^description:\s*\S", f.read_text(errors="replace"), re.M)]
+    tag = "PASS" if not bad else "WARN"
+    extra = f" (missing description: {', '.join(bad)})" if bad else ""
+    print(f"  {tag} skills: {len(skills)} indexed{extra}")
+    if MEMORY_FILE.exists():
+        n = len(MEMORY_FILE.read_text(errors="replace").splitlines())
+        print(f"  PASS memory: {n} entries")
+    else:
+        print("  PASS memory: empty (created on first remember)")
+    try:
+        SESSIONS_DIR.mkdir(exist_ok=True)
+        tf = SESSIONS_DIR / ".doctor"
+        tf.write_text("x")
+        tf.unlink()
+        print(f"  PASS sessions dir writable ({SESSIONS_DIR})")
+    except Exception as e:
+        fails += 1
+        print(f"  FAIL sessions dir: {e}")
+    print(f"  PASS python {sys.version.split()[0]}")
+    print("doctor: " + ("HEALTHY" if fails == 0 else f"{fails} failure(s)"))
+    return 0 if fails == 0 else 1
+
+
 # ---------------------------------------------------------------- CLI
 
 def main():
@@ -456,9 +647,15 @@ def main():
     ap.add_argument("--system", default="", help="extra system instructions")
     ap.add_argument("--json", dest="as_json", action="store_true",
                     help="emit one JSON result line (for scripting)")
+    ap.add_argument("--think", action="store_true",
+                    help="high reasoning_effort (slower, deeper — NCL hard mode)")
+    ap.add_argument("--doctor", action="store_true",
+                    help="run self-diagnostics and exit")
     args = ap.parse_args()
 
     base, key, model = get_config(args)
+    if args.doctor:
+        sys.exit(doctor(base, key, model))
 
     # session setup
     if args.resume:
@@ -491,7 +688,8 @@ def main():
         msgs.append({"role": "user", "content": prompt})
         fh.write(json.dumps(msgs[-1]) + "\n")
         fh.flush()
-        return run_turn(base, key, model, msgs, args.max_steps, quiet, fh)
+        return run_turn(base, key, model, msgs, args.max_steps, quiet, fh,
+                        args.think)
 
     if args.prompt:
         answer, steps, usage = run(args.prompt)
@@ -518,6 +716,10 @@ def main():
             break
         line = line.strip()
         if not line:
+            continue
+        if line == "/compact":
+            did = compact(base, key, model, msgs)
+            print("compacted older history" if did else "nothing to compact yet")
             continue
         if line in ("/quit", "/exit", "quit", "exit"):
             break
