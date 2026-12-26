@@ -1,0 +1,535 @@
+#!/usr/bin/env python3
+"""Argus - a tiny from-scratch agent harness. Python stdlib only, zero deps.
+
+Works with any OpenAI-compatible endpoint (Strata, llama.cpp, Ollama, OpenAI).
+
+Usage:
+  argus.py "prompt"              one-shot
+  argus.py                       interactive REPL
+  argus.py --continue           resume the most recent session
+  argus.py --resume PATH        resume a specific session file
+  argus.py --json "prompt"      machine-readable output (for scripting)
+
+Env:
+  ARGUS_BASE_URL   default http://127.0.0.1:8080/v1
+  ARGUS_API_KEY    falls back to HERMES_CUSTOM_*_API_KEY in ~/.hermes/.env
+  ARGUS_MODEL      falls back to the first model served by the endpoint
+  NO_COLOR         disable ANSI colors
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+SKILLS_DIR = ROOT / "skills"
+SESSIONS_DIR = ROOT / "sessions"
+MEMORY_FILE = ROOT / "memory.jsonl"
+
+TRUNC_HEAD = 1200
+TRUNC_TAIL = 2800
+SHELL_TIMEOUT = 120
+MAX_STEPS = 30
+MEMORY_MAX_LINES = 200
+MEMORY_KEEP_LINES = 150
+
+SUPPORTS_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def c(code: int, s: str) -> str:
+    return f"\033[{code}m{s}\033[0m" if SUPPORTS_COLOR else s
+
+
+# ---------------------------------------------------------------- config
+
+def _hermes_key() -> str | None:
+    """Reuse the Strata key already sitting in ~/.hermes/.env, if present."""
+    envf = Path.home() / ".hermes" / ".env"
+    if not envf.exists():
+        return None
+    for line in envf.read_text(errors="replace").splitlines():
+        line = line.strip()
+        if line.startswith("#") or "=" not in line:
+            continue
+        if re.match(r"^HERMES_CUSTOM_.*API_KEY$", line.split("=", 1)[0]):
+            return line.split("=", 1)[1].strip().strip("\"'")
+    return None
+
+
+def get_config(args) -> tuple[str, str, str]:
+    base = (args.base_url or os.environ.get("ARGUS_BASE_URL")
+            or "http://127.0.0.1:8080/v1").rstrip("/")
+    key = args.api_key or os.environ.get("ARGUS_API_KEY") or _hermes_key() or ""
+    model = args.model or os.environ.get("ARGUS_MODEL")
+    if not model:
+        try:
+            req = urllib.request.Request(base + "/models",
+                                         headers={"Authorization": f"Bearer {key}"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                model = json.load(r)["data"][0]["id"]
+        except Exception:
+            model = "qwen4-35b-a3b-custom-uncensored"
+    return base, key, model
+
+
+# ---------------------------------------------------------------- LLM transport
+
+def _post(base: str, key: str, payload: dict):
+    req = urllib.request.Request(
+        base + "/chat/completions",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json",
+                 "Authorization": f"Bearer {key}"},
+        method="POST")
+    return urllib.request.urlopen(req, timeout=600)
+
+
+def chat(base: str, key: str, model: str, messages: list, tools: list,
+         stream: bool = True):
+    """One completion call. Returns (content, tool_calls, usage)."""
+    payload: dict = {"model": model, "messages": messages, "stream": stream}
+    if tools:
+        payload["tools"] = tools
+    if stream:
+        payload["stream_options"] = {"include_usage": True}
+
+    last_err: Exception | None = None
+    for attempt in range(3):
+        try:
+            with _post(base, key, payload) as r:
+                return _parse_stream(r) if stream else _parse_one(r)
+        except urllib.error.HTTPError as e:
+            body = e.read().decode(errors="replace")[:400]
+            if e.code >= 500 and attempt < 2:
+                last_err = e
+                time.sleep(2 * (attempt + 1))
+                continue
+            raise SystemExit(f"argus: HTTP {e.code}: {body}")
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            if attempt < 2:
+                last_err = e
+                time.sleep(2 * (attempt + 1))
+                continue
+            raise SystemExit(f"argus: endpoint unreachable ({e}). "
+                             f"Is the model server up? base={base}")
+    raise SystemExit(f"argus: retries exhausted ({last_err})")
+
+
+def _parse_stream(resp):
+    content_parts: list[str] = []
+    tc: dict[int, dict] = {}
+    usage = None
+    for raw in resp:
+        line = raw.decode("utf-8", "replace").strip()
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if data == "[DONE]":
+            break
+        try:
+            chunk = json.loads(data)
+        except json.JSONDecodeError:
+            continue
+        if chunk.get("usage"):
+            usage = chunk["usage"]
+        for ch in chunk.get("choices", []):
+            d = ch.get("delta") or {}
+            if d.get("content"):
+                content_parts.append(d["content"])
+                sys.stdout.write(d["content"])
+                sys.stdout.flush()
+            for t in d.get("tool_calls") or []:
+                i = t.get("index", 0)
+                e = tc.setdefault(i, {"id": "", "name": "", "args": ""})
+                if t.get("id"):
+                    e["id"] = t["id"]
+                fn = t.get("function") or {}
+                if fn.get("name"):
+                    e["name"] = fn["name"]
+                if fn.get("arguments"):
+                    e["args"] += fn["arguments"]
+    sys.stdout.write("\n")
+    calls = [{"id": e["id"] or f"call_{i}", "name": e["name"], "args": e["args"]}
+             for i, e in sorted(tc.items()) if e["name"]]
+    return "".join(content_parts), calls, usage
+
+
+def _parse_one(resp):
+    data = json.load(resp)
+    msg = data["choices"][0]["message"]
+    calls = []
+    for t in msg.get("tool_calls") or []:
+        calls.append({"id": t.get("id", ""), "name": t["function"]["name"],
+                      "args": t["function"].get("arguments", "")})
+    return msg.get("content") or "", calls, data.get("usage")
+
+
+# ---------------------------------------------------------------- tools
+
+def trunc(s: str, head: int = TRUNC_HEAD, tail: int = TRUNC_TAIL) -> str:
+    if len(s) <= head + tail:
+        return s
+    return (s[:head] + f"\n...[{len(s) - head - tail} chars truncated]...\n"
+            + s[-tail:])
+
+
+def t_shell(a: dict) -> str:
+    cmd = a.get("command", "")
+    timeout = min(int(a.get("timeout") or SHELL_TIMEOUT), 600)
+    try:
+        p = subprocess.run(cmd, shell=True, capture_output=True, text=True,
+                           timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return f"(timed out after {timeout}s)"
+    out = p.stdout or ""
+    if p.stderr:
+        out += ("\n[stderr]\n" + p.stderr)
+    if not out.strip():
+        out = f"(exit {p.returncode}, no output)"
+    return trunc(out)
+
+
+def t_read(a: dict) -> str:
+    path = Path(a["path"]).expanduser()
+    if not path.exists():
+        return f"ERROR: no such file: {path}"
+    lines = path.read_text(errors="replace").splitlines()
+    offset = max(int(a.get("offset") or 1), 1)
+    limit = min(int(a.get("limit") or 200), 2000)
+    chunk = lines[offset - 1: offset - 1 + limit]
+    body = "\n".join(chunk) if chunk else "(empty range)"
+    return trunc(f"{path} — lines {offset}-{offset + len(chunk) - 1} of {len(lines)}\n"
+                 + body)
+
+
+def t_write(a: dict) -> str:
+    path = Path(a["path"]).expanduser()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(a.get("content", ""))
+    return f"wrote {path} ({path.stat().st_size} bytes)"
+
+
+def t_search(a: dict) -> str:
+    pattern = a["pattern"]
+    path = a.get("path") or "."
+    limit = min(int(a.get("limit") or 50), 200)
+    rg = shutil.which("rg")
+    if rg:
+        cmd = [rg, "-n", "--no-heading", "--max-columns", "200", pattern, path]
+        if a.get("glob"):
+            cmd += ["-g", a["glob"]]
+        cmd += ["|", "head", "-n", str(limit)]
+    else:
+        cmd = ["grep", "-rn", "--line-number", pattern, path,
+               "|", "head", "-n", str(limit)]
+        if a.get("glob"):
+            cmd += ["--include", a["glob"]]
+    p = subprocess.run(" ".join(cmd), shell=True, capture_output=True, text=True)
+    out = (p.stdout or "") + (p.stderr or "")
+    return trunc(out or "(no matches)")
+
+
+def t_skill(a: dict) -> str:
+    name = a.get("name", "").strip().lower()
+    f = SKILLS_DIR / f"{name}.md"
+    if not f.exists():
+        return f"ERROR: no skill '{name}'. Available: {skill_names()}"
+    return trunc(f.read_text(errors="replace"), 3000, 5000)
+
+
+def t_remember(a: dict) -> str:
+    text = a.get("text", "").strip()
+    if not text:
+        return "ERROR: empty memory"
+    entry = {"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+             "text": text}
+    with MEMORY_FILE.open("a") as fh:
+        fh.write(json.dumps(entry) + "\n")
+    lines = MEMORY_FILE.read_text().splitlines()
+    if len(lines) > MEMORY_MAX_LINES:
+        MEMORY_FILE.write_text("\n".join(lines[-MEMORY_KEEP_LINES:]) + "\n")
+    return "remembered"
+
+
+DISPATCH = {"shell": t_shell, "read_file": t_read, "write_file": t_write,
+            "search": t_search, "load_skill": t_skill, "remember": t_remember}
+
+
+def _schema(name, desc, props, required):
+    return {"type": "function", "function": {
+        "name": name, "description": desc,
+        "parameters": {"type": "object", "properties": props,
+                       "required": required}}}
+
+
+TOOLS = [
+    _schema("shell", "Run a bash command on the local box. Chain commands "
+            "with && or ; in ONE call instead of round-tripping.",
+            {"command": {"type": "string", "description": "the bash command"},
+             "timeout": {"type": "integer", "description": "seconds (default 120)"}},
+            ["command"]),
+    _schema("read_file", "Read a text file. offset is the 1-based start line.",
+            {"path": {"type": "string"}, "offset": {"type": "integer"},
+             "limit": {"type": "integer"}},
+            ["path"]),
+    _schema("write_file", "Overwrite a whole file (parent dirs auto-created).",
+            {"path": {"type": "string"}, "content": {"type": "string"}},
+            ["path", "content"]),
+    _schema("search", "Ripgrep-style content search. Returns path:line:content.",
+            {"pattern": {"type": "string"}, "path": {"type": "string"},
+             "glob": {"type": "string"}, "limit": {"type": "integer"}},
+            ["pattern"]),
+    _schema("load_skill", "Load a skill playbook by name. The Skills index in "
+            "the system prompt lists available names + descriptions.",
+            {"name": {"type": "string"}},
+            ["name"]),
+    _schema("remember", "Store one durable fact (topology, gotchas, "
+            "preferences). Keep it short; it is re-injected every turn.",
+            {"text": {"type": "string"}},
+            ["text"]),
+]
+
+
+# ---------------------------------------------------------------- skills / memory
+
+def skill_names() -> str:
+    return ", ".join(sorted(f.stem for f in SKILLS_DIR.glob("*.md")))
+
+
+def skill_index() -> str:
+    out = []
+    for f in sorted(SKILLS_DIR.glob("*.md")):
+        text = f.read_text(errors="replace")
+        m = re.search(r"^description:\s*(.+)$", text, re.M)
+        out.append(f"- {f.stem}: {m.group(1).strip() if m else '(no description)'}")
+    return "\n".join(out) or "(none)"
+
+
+def read_memory_tail(limit: int = 3000) -> str:
+    if not MEMORY_FILE.exists():
+        return ""
+    text = MEMORY_FILE.read_text(errors="replace")
+    if len(text) > limit:
+        text = text[-limit:]
+        text = text[text.find("\n") + 1:]
+    bullets = []
+    for line in text.splitlines():
+        try:
+            bullets.append("- " + json.loads(line)["text"])
+        except (json.JSONDecodeError, KeyError):
+            pass
+    return "\n".join(bullets)
+
+
+BASE_PROMPT = """You are Argus — Ramiro's from-scratch agent harness: his homelab \
+manager, security-practice partner (NCL, blue/red team), and school aide.
+
+Rules:
+- Direct and complete. No filler, no moralizing. Quote real tool output; \
+never invent results.
+- Plain text only: no markdown headers, no **bold**, no code fences. Use \
+indentation and blank lines.
+- Batch: prefer ONE shell call chaining commands (&&, ;) over many round-trips.
+- Tool output is truncated head+tail at 4000 chars. If you need the middle, \
+rerun with a narrower filter.
+- When a task matches a skill below, call load_skill FIRST.
+- remember() durable facts (topology, gotchas, preferences).
+- Separate what you verified from what you assume.
+
+Host: NixOS desktop. Ryzen 7 8700F, 62GB RAM, RTX 5070 Ti 16GB. Local model \
+served via Strata (OpenAI-compatible) on 127.0.0.1:8080."""
+
+
+def system_prompt(extra: str = "") -> str:
+    parts = [BASE_PROMPT]
+    idx = skill_index()
+    if idx != "(none)":
+        parts.append("## Skills (load with load_skill)\n" + idx)
+    mem = read_memory_tail()
+    if mem:
+        parts.append("## Memory (durable facts, newest last)\n" + mem)
+    if extra:
+        parts.append("## Extra instructions\n" + extra)
+    return "\n\n".join(parts)
+
+
+# ---------------------------------------------------------------- agent loop
+
+def run_turn(base, key, model, messages, max_steps=MAX_STEPS, quiet=False,
+             session_fh=None):
+    usage = {"prompt_tokens": 0, "completion_tokens": 0}
+    steps = 0
+    while steps < max_steps:
+        steps += 1
+        sysmsg = {"role": "system", "content": system_prompt()}
+        if messages and messages[0].get("role") == "system":
+            messages[0] = sysmsg
+        else:
+            messages.insert(0, sysmsg)
+        content, calls, u = chat(base, key, model, messages, TOOLS, stream=not quiet)
+        if u:
+            usage["prompt_tokens"] += u.get("prompt_tokens", 0)
+            usage["completion_tokens"] += u.get("completion_tokens", 0)
+        if not calls:
+            if session_fh:
+                session_fh.write(json.dumps({"role": "assistant",
+                                             "content": content}) + "\n")
+                session_fh.flush()
+            return content, steps, usage
+        tc_list = []
+        for tc in calls:
+            tc_list.append({"id": tc["id"], "type": "function",
+                            "function": {"name": tc["name"],
+                                         "arguments": tc["args"]}})
+        messages.append({"role": "assistant", "content": content or None,
+                         "tool_calls": tc_list})
+        if session_fh:
+            session_fh.write(json.dumps(messages[-1]) + "\n")
+            session_fh.flush()
+        for tc in calls:
+            if not quiet:
+                arg_preview = tc["args"][:120].replace("\n", " ")
+                print(c(36, f"  -> {tc['name']}: {arg_preview}"))
+            try:
+                a = json.loads(tc["args"]) if tc["args"].strip() else {}
+                result = DISPATCH[tc["name"]](a)
+            except KeyError:
+                result = f"ERROR: unknown tool '{tc['name']}'"
+            except json.JSONDecodeError as e:
+                result = f"ERROR: bad JSON args ({e}). Retry the call."
+            except Exception as e:  # tool-level crash should not kill the turn
+                result = f"ERROR: {type(e).__name__}: {e}"
+            messages.append({"role": "tool", "tool_call_id": tc["id"],
+                             "content": result})
+            if session_fh:
+                session_fh.write(json.dumps(messages[-1]) + "\n")
+                session_fh.flush()
+            if not quiet:
+                preview = result[:200].replace("\n", " ")
+                print(c(90, f"     {preview}"))
+    return "(reached max steps without a final answer)", steps, usage
+
+
+# ---------------------------------------------------------------- sessions
+
+def new_session(model: str, base: str) -> Path:
+    SESSIONS_DIR.mkdir(exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    return SESSIONS_DIR / f"{stamp}.jsonl"
+
+
+def load_session(path: Path) -> list:
+    msgs = []
+    for line in path.read_text(errors="replace").splitlines():
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if "role" in obj:
+            msgs.append(obj)
+    return msgs
+
+
+# ---------------------------------------------------------------- CLI
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog="argus", description="Argus — tiny from-scratch agent harness")
+    ap.add_argument("prompt", nargs="?", help="one-shot prompt; omit for REPL")
+    ap.add_argument("--continue", dest="cont", action="store_true",
+                    help="resume the most recent session")
+    ap.add_argument("--resume", metavar="PATH", help="resume a session file")
+    ap.add_argument("--model")
+    ap.add_argument("--base-url")
+    ap.add_argument("--api-key")
+    ap.add_argument("--max-steps", type=int, default=MAX_STEPS)
+    ap.add_argument("--system", default="", help="extra system instructions")
+    ap.add_argument("--json", dest="as_json", action="store_true",
+                    help="emit one JSON result line (for scripting)")
+    args = ap.parse_args()
+
+    base, key, model = get_config(args)
+
+    # session setup
+    if args.resume:
+        sess = Path(args.resume).expanduser()
+        msgs = load_session(sess)
+        if not msgs:
+            raise SystemExit(f"argus: empty/unreadable session {sess}")
+        fh = sess.open("a")
+    elif args.cont:
+        sess = max(SESSIONS_DIR.glob("*.jsonl"), key=lambda p: p.stat().st_mtime,
+                   default=None)
+        if sess is None:
+            raise SystemExit("argus: no sessions yet")
+        msgs = load_session(sess)
+        fh = sess.open("a")
+    else:
+        sess = new_session(model, base)
+        msgs = [{"role": "system", "content": system_prompt(args.system)}]
+        fh = sess.open("w")
+        fh.write(json.dumps({"meta": {"model": model, "base": base,
+                                      "started": sess.stem}}) + "\n")
+
+    if not args.prompt and not args.cont and not args.resume:
+        # fresh REPL: nothing to run yet
+        pass
+
+    quiet = args.as_json
+
+    def run(prompt: str):
+        msgs.append({"role": "user", "content": prompt})
+        fh.write(json.dumps(msgs[-1]) + "\n")
+        fh.flush()
+        return run_turn(base, key, model, msgs, args.max_steps, quiet, fh)
+
+    if args.prompt:
+        answer, steps, usage = run(args.prompt)
+        if args.as_json:
+            print(json.dumps({"answer": answer, "steps": steps,
+                              "session": str(sess), "usage": usage}))
+        else:
+            print(c(90, f"\n[steps={steps} prompt_tokens={usage['prompt_tokens']} "
+                        f"completion_tokens={usage['completion_tokens']}]"))
+        return
+
+    # REPL
+    try:
+        import readline  # noqa: F401  (history + line editing)
+    except ImportError:
+        pass
+    print(c(36, f"argus — model={model} base={base}"))
+    print(c(90, f"session: {sess}   (/quit to exit)"))
+    while True:
+        try:
+            line = input(c(36, "argus> "))
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        line = line.strip()
+        if not line:
+            continue
+        if line in ("/quit", "/exit", "quit", "exit"):
+            break
+        answer, steps, usage = run(line)
+        print(c(90, f"[steps={steps} prompt_tokens={usage['prompt_tokens']} "
+                    f"completion_tokens={usage['completion_tokens']}]"))
+    fh.close()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\n(interrupted)")
+        sys.exit(130)
