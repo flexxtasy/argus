@@ -74,7 +74,14 @@ Add one: drop `skills/<name>.md` with a `description:` frontmatter line. Done.
 - --doctor self-diagnostics (endpoint/key/skills/memory/sessions)
 - --think reasoning toggle for hard NCL rounds
 
-## Roadmap (v0.3+)
+## Shipped in v0.3 (2026-12-25) — Hermes-style UI
+
+- gray/white palette (cw/cg/cd), custom ASCII wordmark + eye logo, centered banner
+- status bar after every answer: ctx fill bar, accuracy-degradation bar,
+  tok/s, steps — model name included
+- accuracy model: 100% minus 30*ctx-fill minus 4 per compaction (floor 40)
+
+## Roadmap (v0.4+)
 
 - approval mode for destructive shell commands
 - proactive watches: state-change-only alerts (Lyla watch/checkin pattern)

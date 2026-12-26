@@ -47,12 +47,93 @@ MEMORY_KEEP_LINES = 150
 COMPACT_THRESHOLD = 36   # messages before auto-compaction kicks in
 COMPACT_KEEP = 12        # recent messages kept verbatim through compaction
 TOOL_BUDGET = 24000      # chars of tool output per turn before collapsing
+CONTEXT_WINDOW = 262144   # Strata serves 262K context
+STATS = {"compactions": 0}
 
 SUPPORTS_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
 
 
 def c(code: int, s: str) -> str:
     return f"\033[{code}m{s}\033[0m" if SUPPORTS_COLOR else s
+
+
+def _paint(code: str, s: str) -> str:
+    return f"\033[{code}m{s}\033[0m" if SUPPORTS_COLOR else s
+
+
+def cw(s: str) -> str:  # white — logo, prompt, emphasis
+    return _paint("1;37", s)
+
+
+def cg(s: str) -> str:  # gray — tool previews, status
+    return _paint("90", s)
+
+
+def cd(s: str) -> str:  # dim — meta lines
+    return _paint("2;37", s)
+
+
+# ---------------------------------------------------------------- UI / branding
+
+_LOGO_GLYPHS = {
+    "A": ["     _    ", "    / \\   ", "   / _ \\  ", "  / ___ \\ ", " /_/   \\_\\"],
+    "R": [" _ __ __ _ ", "| '__/ _` |", "| | | (_| |", "|_|  \\__,_|"],
+    "G": ["  __ _ ", " / _` |", "| (_| |", " \\__,_|"],
+    "U": [" _   _ ", "| | | |", "| |_| |", " \\__,_|"],
+    "S": [" ___ ", "/ __|", "\\__ \\", "|___/"],
+}
+
+
+def _render(word: str) -> str:
+    """Render wordmark lines, baseline-aligned (short glyphs pad on top)."""
+    h = max(len(g) for g in _LOGO_GLYPHS.values())
+    rows = []
+    for i in range(h):
+        row = ""
+        for ch in word:
+            g = _LOGO_GLYPHS[ch]
+            pad = h - len(g)
+            row += (" " * pad if i < pad else g[i - pad]) + "  "
+        rows.append(row.rstrip())
+    return "\n".join("  " + r for r in rows)
+
+
+EYE = ('   .-"""-.   \n'
+       '  ( o  o )   \n'
+       "   '-..-'   \n")
+
+LOGO = _render("ARGUS")
+
+
+def bar(frac: float, width: int = 20) -> str:
+    frac = max(0.0, min(1.0, frac))
+    n = int(round(frac * width))
+    return "█" * n + "░" * (width - n)
+
+
+def status_line(model: str, usage: dict, steps: int, elapsed: float) -> str:
+    """Hermes-style status: ctx fill, accuracy degradation, tok/s, steps."""
+    fill = usage["prompt_tokens"] / CONTEXT_WINDOW
+    acc = max(40, round(100 - 30 * fill - 4 * STATS["compactions"]))
+    tps = (usage["completion_tokens"] / elapsed) if elapsed > 0.1 else 0.0
+    win = f"{CONTEXT_WINDOW / 1000:.0f}K"
+    used = f"{usage['prompt_tokens'] / 1000:.1f}K"
+    return (f" {model}  ctx {bar(fill)} {used}/{win}  "
+            f"acc {bar(acc / 100, 10)} {acc}%  "
+            f"{tps:.1f} tok/s  steps={steps}")
+
+
+def banner(model: str, base: str) -> str:
+    n_mem = (len(MEMORY_FILE.read_text(errors="replace").splitlines())
+             if MEMORY_FILE.exists() else 0)
+    n_sk = len(list(SKILLS_DIR.glob("*.md")))
+    art = [l.rstrip() for l in (EYE + "\n" + LOGO).split("\n")]
+    w = max(len(l) for l in art)
+    lines = [cw("  " + l.center(w)) for l in art]
+    lines.append(cw("  ARGUS v0.3 — the all-seeing agent harness (stdlib only)"))
+    lines.append(cd(f"  model={model}  endpoint={base}  "
+                    f"skills={n_sk}  memory={n_mem} entries"))
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------- config
@@ -503,6 +584,7 @@ def compact(base, key, model, messages):
                    {"role": "user",
                     "content": "[Summary of earlier turns, provided for context.]"},
                    {"role": "assistant", "content": summary}] + keep
+    STATS["compactions"] += 1
     return True
 
 
@@ -546,7 +628,7 @@ def run_turn(base, key, model, messages, max_steps=MAX_STEPS, quiet=False,
         for tc in calls:
             if not quiet:
                 arg_preview = tc["args"][:120].replace("\n", " ")
-                print(c(36, f"  -> {tc['name']}: {arg_preview}"))
+                print(cg(f"  -> {tc['name']}: {arg_preview}"))
             try:
                 a = json.loads(tc["args"]) if tc["args"].strip() else {}
                 result = DISPATCH[tc["name"]](a)
@@ -685,20 +767,21 @@ def main():
     quiet = args.as_json
 
     def run(prompt: str):
+        t0 = time.time()
         msgs.append({"role": "user", "content": prompt})
         fh.write(json.dumps(msgs[-1]) + "\n")
         fh.flush()
-        return run_turn(base, key, model, msgs, args.max_steps, quiet, fh,
-                        args.think)
+        answer, steps, usage = run_turn(base, key, model, msgs, args.max_steps,
+                                        quiet, fh, args.think)
+        return answer, steps, usage, time.time() - t0
 
     if args.prompt:
-        answer, steps, usage = run(args.prompt)
+        answer, steps, usage, el = run(args.prompt)
         if args.as_json:
             print(json.dumps({"answer": answer, "steps": steps,
                               "session": str(sess), "usage": usage}))
         else:
-            print(c(90, f"\n[steps={steps} prompt_tokens={usage['prompt_tokens']} "
-                        f"completion_tokens={usage['completion_tokens']}]"))
+            print(cg("\n" + status_line(model, usage, steps, el)))
         return
 
     # REPL
@@ -706,11 +789,11 @@ def main():
         import readline  # noqa: F401  (history + line editing)
     except ImportError:
         pass
-    print(c(36, f"argus — model={model} base={base}"))
-    print(c(90, f"session: {sess}   (/quit to exit)"))
+    print(banner(model, base))
+    print(cd(f"  session: {sess}   (/quit to exit, /compact to compact now)"))
     while True:
         try:
-            line = input(c(36, "argus> "))
+            line = input(cw("argus> "))
         except (EOFError, KeyboardInterrupt):
             print()
             break
@@ -723,9 +806,8 @@ def main():
             continue
         if line in ("/quit", "/exit", "quit", "exit"):
             break
-        answer, steps, usage = run(line)
-        print(c(90, f"[steps={steps} prompt_tokens={usage['prompt_tokens']} "
-                    f"completion_tokens={usage['completion_tokens']}]"))
+        answer, steps, usage, el = run(line)
+        print(cg(status_line(model, usage, steps, el)))
     fh.close()
 
 
