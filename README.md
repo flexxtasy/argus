@@ -80,6 +80,8 @@ Add one: drop `skills/<name>.md` with a `description:` frontmatter line. Done.
 - status bar after every answer: ctx fill bar, accuracy-degradation bar,
   tok/s, steps — model name included
 - accuracy model: 100% minus 30*ctx-fill minus 4 per compaction (floor 40)
+- REPL commands: /compact /copy /img /help /quit — `argus` symlinked into
+  ~/.local/bin so it's a first-class command like `hermes`
 
 ## Roadmap (v0.4+)
 

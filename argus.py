@@ -136,6 +136,56 @@ def banner(model: str, base: str) -> str:
     return "\n".join(lines)
 
 
+def _clip_copy(text: str) -> bool:
+    """Copy text to the system clipboard (Wayland first, then X11/mac).
+
+    stdout/stderr go to DEVNULL, NOT capture_output: wl-copy/xclip fork a
+    background clipboard server that inherits the stdout pipe, so waiting on
+    the pipe for EOF deadlocks (the server holds it open forever).
+    """
+    for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["pbcopy"]):
+        if shutil.which(cmd[0]):
+            p = subprocess.run(cmd, input=text, text=True,
+                               stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
+            if p.returncode == 0:
+                return True
+    return False
+
+
+def _clip_image():
+    """Grab an image off the clipboard; save under sessions/images/."""
+    for args in (["wl-paste", "--type", "image/png"],
+                 ["xclip", "-selection", "clipboard", "-t", "image/png", "-o"]):
+        if not shutil.which(args[0]):
+            continue
+        p = subprocess.run(args, capture_output=True)
+        if p.returncode == 0 and len(p.stdout) > 8:
+            d = SESSIONS_DIR / "images"
+            d.mkdir(exist_ok=True)
+            f = d / f"clip-{datetime.now().strftime('%Y%m%d-%H%M%S')}.png"
+            f.write_bytes(p.stdout)
+            return f
+    return None
+
+
+def _unclosed(s: str) -> bool:
+    """True when a line has unbalanced (){}[] or quotes — paste continuation."""
+    stack, q = [], None
+    pairs = {")": "(", "]": "[", "}": "{"}
+    for ch in s:
+        if q:
+            if ch == q:
+                q = None
+        elif ch in "\"'":
+            q = ch
+        elif ch in "([{":
+            stack.append(ch)
+        elif ch in pairs and stack and stack[-1] == pairs[ch]:
+            stack.pop()
+    return bool(stack) or q is not None
+
+
 # ---------------------------------------------------------------- config
 
 def _hermes_key() -> str | None:
@@ -610,6 +660,7 @@ def run_turn(base, key, model, messages, max_steps=MAX_STEPS, quiet=False,
             usage["prompt_tokens"] += u.get("prompt_tokens", 0)
             usage["completion_tokens"] += u.get("completion_tokens", 0)
         if not calls:
+            messages.append({"role": "assistant", "content": content})
             if session_fh:
                 session_fh.write(json.dumps({"role": "assistant",
                                              "content": content}) + "\n")
@@ -797,12 +848,46 @@ def main():
         except (EOFError, KeyboardInterrupt):
             print()
             break
+        while _unclosed(line):  # multi-line paste: keep reading
+            try:
+                line += "\n" + input(cg("   ... "))
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
         line = line.strip()
         if not line:
             continue
         if line == "/compact":
             did = compact(base, key, model, msgs)
             print("compacted older history" if did else "nothing to compact yet")
+            continue
+        if line == "/copy":
+            last = next((m["content"] for m in reversed(msgs)
+                         if m.get("role") == "assistant" and m.get("content")), "")
+            print("copied last answer to clipboard" if _clip_copy(last)
+                  else "clipboard copy failed (need wl-copy or xclip)")
+            continue
+        if line == "/img":
+            f = _clip_image()
+            if f is None:
+                print("no image on clipboard — copy an image first")
+            else:
+                note = f"[pasted image saved to {f}]"
+                if shutil.which("tesseract"):
+                    p = subprocess.run(["tesseract", str(f), "-"],
+                                       capture_output=True, text=True)
+                    if p.stdout.strip():
+                        note += "\nOCR:\n" + p.stdout.strip()[:1500]
+                msgs.append({"role": "user", "content": note})
+                fh.write(json.dumps(msgs[-1]) + "\n")
+                fh.flush()
+                print(cg(f"  image attached: {f}"))
+            continue
+        if line == "/help":
+            print("  /compact  compact older history\n"
+                  "  /copy     copy last answer to clipboard\n"
+                  "  /img      attach clipboard image (OCR if tesseract)\n"
+                  "  /quit     exit")
             continue
         if line in ("/quit", "/exit", "quit", "exit"):
             break
