@@ -53,6 +53,15 @@ TOOL_BUDGET = 24000      # chars of tool output per turn before collapsing
 CONTEXT_WINDOW = 262144   # Strata serves 262K context
 DELEGATE_TIMEOUT = 900    # seconds a sub-agent may run before we cut it loose
 DELEGATE_MAX_DEPTH = 2    # sub-agents may delegate once more, no deeper
+APPROVE_GATE = False      # REPL gate: destructive shell cmds need a y/n line
+INBOX: "queue.Queue" = queue.Queue()   # reader thread -> main loop -> gate
+JOBS: dict = {}           # bg job id -> {proc, cmd, file, t0}
+JOBS_LOCK = threading.Lock()
+JOB_SEQ = 0
+DESTRUCTIVE_RE = re.compile(
+    r"(rm\s+-[rf]{1,2}\b|mkfs\b|dd\s+if=|reboot\b|shutdown\b|poweroff\b|"
+    r"iptables\s+-F|pkill\s+-9|kill\s+-9|truncate\s|chmod\s+-R\s+777|"
+    r"git\s+push\s+--force|>\s*/dev/sd|mv\s+/)", re.I)
 STATS = {"compactions": 0}
 ANSWER_BUF: list[str] = []   # final-answer stream chunks (rendered in box)
 LIVE_STREAM = True           # stream tokens live (REPL and one-shot)
@@ -210,7 +219,7 @@ def banner(model: str, base: str) -> str:
     art = [l.rstrip() for l in (EYE + "\n" + LOGO).split("\n")]
     w = max(len(l) for l in art)
     lines = [cw("  " + l.center(w)) for l in art]
-    lines.append(cw("  ARGUS v0.3.5 — the all-seeing agent harness (stdlib only)"))
+    lines.append(cw("  ARGUS v0.3.6 — the all-seeing agent harness (stdlib only)"))
     lines.append(cd(f"  model={model}  endpoint={base}  "
                     f"skills={n_sk}  memory={n_mem} entries"))
     return "\n".join(lines)
@@ -462,9 +471,63 @@ def trunc(s: str, head: int = TRUNC_HEAD, tail: int = TRUNC_TAIL) -> str:
             + s[-tail:])
 
 
+def coerce_args(name: str, args: dict):
+    """Hermes-style schema-guided repair: coerce string-typed ints/bools/arrays
+    the model emitted wrong, and refuse missing required fields BY NAME before
+    the handler runs. Originals kept when a repair is not unambiguous."""
+    schema = next((t for t in TOOLS if t["function"]["name"] == name), None)
+    if schema is None or not isinstance(args, dict):
+        return args, None
+    params = schema["function"]["parameters"]
+    props = params.get("properties") or {}
+    for r in params.get("required") or []:
+        if r not in args:
+            return args, f"ERROR: missing required arg '{r}' for tool '{name}'"
+    for k, v in list(args.items()):
+        p = props.get(k)
+        if not isinstance(p, dict):
+            continue
+        typ = p.get("type")
+        if typ == "integer" and isinstance(v, str):
+            try:
+                args[k] = int(v)
+            except ValueError:
+                pass
+        elif typ == "number" and isinstance(v, str):
+            try:
+                args[k] = float(v)
+            except ValueError:
+                pass
+        elif typ == "boolean" and isinstance(v, str):
+            args[k] = v.strip().lower() in ("1", "true", "yes", "on")
+        elif typ == "array" and not isinstance(v, (list, tuple)):
+            if isinstance(v, str) and v.strip().startswith("["):
+                try:
+                    parsed = json.loads(v)
+                    if isinstance(parsed, list):
+                        args[k] = parsed
+                        continue
+                except json.JSONDecodeError:
+                    pass
+            args[k] = [v]
+    return args, None
+
+
 def t_shell(a: dict) -> str:
     cmd = a.get("command", "")
     timeout = min(int(a.get("timeout") or SHELL_TIMEOUT), 600)
+    if a.get("bg"):
+        global JOB_SEQ
+        with JOBS_LOCK:
+            JOB_SEQ += 1
+            jid = JOB_SEQ
+        jdir = SESSIONS_DIR / "jobs"
+        jdir.mkdir(exist_ok=True)
+        lf = (jdir / f"{jid}.log").open("w")
+        p = subprocess.Popen(cmd, shell=True, stdout=lf,
+                             stderr=subprocess.STDOUT, text=True, cwd=str(ROOT))
+        JOBS[jid] = {"proc": p, "cmd": cmd, "file": lf, "t0": time.time()}
+        return f"[bg job {jid} started: {cmd[:100]}]"
     try:
         p = subprocess.run(cmd, shell=True, capture_output=True, text=True,
                            timeout=timeout)
@@ -476,6 +539,74 @@ def t_shell(a: dict) -> str:
     if not out.strip():
         out = f"(exit {p.returncode}, no output)"
     return trunc(out)
+
+
+def t_jobs(a: dict) -> str:
+    action = a.get("action", "list")
+    if action == "list":
+        if not JOBS:
+            return "(no jobs)"
+        lines = []
+        for jid, j in JOBS.items():
+            state = ("running" if j["proc"].poll() is None
+                     else f"exit {j['proc'].returncode}")
+            lines.append(f"{jid}: {state}  {j['cmd'][:80]}")
+        return "\n".join(lines)
+    jid = int(a.get("id", -1))
+    j = JOBS.get(jid)
+    if j is None:
+        return f"ERROR: no job {jid}"
+    if action == "kill":
+        j["proc"].terminate()
+        return f"job {jid} terminated"
+    if j["proc"].poll() is None:
+        return f"job {jid} still running ({time.time() - j['t0']:.0f}s)"
+    j["file"].close()
+    text = Path(j["file"].name).read_text(errors="replace")
+    return (f"job {jid} exit {j['proc'].returncode}\n"
+            + trunc(text or "(no output)"))
+
+
+NMAP_PROFILES = {"top1000": [], "full": ["-p-"],
+                 "udp": ["-sU", "--top-ports", "100"],
+                 "service": ["-sV", "--version-light"], "ping": ["-sn"],
+                 "vuln": ["--script", "vuln"]}
+
+
+def t_nmap(a: dict) -> str:
+    if not shutil.which("nmap"):
+        return "ERROR: nmap not installed"
+    flags = NMAP_PROFILES.get(str(a.get("profile", "top1000")), [])
+    cmd = ["nmap", "-Pn"] + flags
+    if a.get("ports"):
+        cmd += ["-p", str(a["ports"])]
+    if a.get("script"):
+        cmd += ["--script", str(a["script"])]
+    cmd.append(a["target"])
+    timeout = min(int(a.get("timeout") or 300), 600)
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return f"(nmap timed out after {timeout}s)"
+    out = (p.stdout or "") + (("\n[stderr]\n" + p.stderr) if p.stderr else "")
+    return trunc(out or f"(exit {p.returncode}, no output)")
+
+
+def t_http(a: dict) -> str:
+    req = urllib.request.Request(a["url"], method=a.get("method", "GET"),
+                                 headers={"User-Agent": "argus/0.3.6 pentest recon"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            status, headers = r.status, dict(r.headers)
+            body = r.read(4000).decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        status, headers = e.code, dict(e.headers)
+        body = e.read(2000).decode("utf-8", "replace")
+    except Exception as e:
+        return f"ERROR: {type(e).__name__}: {e}"
+    hs = "\n".join(f"{k}: {v}" for k, v in list(headers.items())[:14])
+    return (f"HTTP {status}\n{hs}\n--- body ---\n"
+            + trunc(body, 600, 1400))
 
 
 def t_read(a: dict) -> str:
@@ -635,7 +766,8 @@ def t_delegate(a: dict) -> str:
 DISPATCH = {"shell": t_shell, "read_file": t_read, "write_file": t_write,
             "search": t_search, "load_skill": t_skill, "remember": t_remember,
             "run_python": t_python, "search_history": t_hist,
-            "delegate": t_delegate}
+            "delegate": t_delegate, "jobs": t_jobs, "nmap": t_nmap,
+            "http": t_http}
 
 
 def _schema(name, desc, props, required):
@@ -647,9 +779,11 @@ def _schema(name, desc, props, required):
 
 TOOLS = [
     _schema("shell", "Run a bash command on the local box. Chain commands "
-            "with && or ; in ONE call instead of round-tripping.",
+            "with && or ; in ONE call instead of round-tripping. bg:true "
+            "detaches long jobs (nmap, scans, cracks) — poll with jobs.",
             {"command": {"type": "string", "description": "the bash command"},
-             "timeout": {"type": "integer", "description": "seconds (default 120)"}},
+             "timeout": {"type": "integer", "description": "seconds (default 120)"},
+             "bg": {"type": "boolean", "description": "run detached in background"}},
             ["command"]),
     _schema("read_file", "Read a text file. offset is the 1-based start line.",
             {"path": {"type": "string"}, "offset": {"type": "integer"},
@@ -687,6 +821,22 @@ TOOLS = [
             {"task": {"type": "string",
                       "description": "full task spec: goal, inputs, expected output"}},
             ["task"]),
+    _schema("jobs", "Manage background shell jobs started with shell bg:true. "
+            "action=list|poll|kill; id is the job number from the start message.",
+            {"action": {"type": "string",
+                        "enum": ["list", "poll", "kill"]},
+             "id": {"type": "integer"}},
+            ["action"]),
+    _schema("nmap", "Nmap scan. profile: top1000|full|udp|service|ping|vuln. "
+            "ports like '80,443,8080' or '1-1000'; script for --script.",
+            {"target": {"type": "string"}, "profile": {"type": "string"},
+             "ports": {"type": "string"}, "script": {"type": "string"},
+             "timeout": {"type": "integer"}},
+            ["target"]),
+    _schema("http", "HTTP recon fetch: status line, response headers, body "
+            "head. Follows redirects. Good for server banners and auth walls.",
+            {"url": {"type": "string"}, "method": {"type": "string"}},
+            ["url"]),
 ]
 
 
@@ -733,6 +883,8 @@ indentation and blank lines.
   related checks, or ONE shell call chaining commands (&&, ;) — never many
   round-trips.
 - delegate: hand a self-contained subtask (research, scraping, bulk file work) to a fresh-context sub-agent; only its final answer returns here.
+- Long jobs (nmap scans, dir busting, cracks): shell with bg:true, then jobs(action=poll, id=N) until done. Never block a turn on a slow scan.
+- Pentest flow: recon (http recon, nmap ping) → scan (nmap service/vuln) → enum (gobuster/ffuf/hydra via shell) → exploit → post-exploit → write the report under reports/.
 - If you say you wrote or changed a file, you must have actually called the
   tool this turn. A claim about a write is a claim about a tool call.
 - Tool output is truncated head+tail at 4000 chars. If you need the middle, \
@@ -862,7 +1014,18 @@ def run_turn(base, key, model, messages, max_steps=MAX_STEPS, quiet=False,
                 print(cg(f"  -> {tc['name']}: {arg_preview}"))
             try:
                 a = json.loads(tc["args"]) if tc["args"].strip() else {}
-                result = DISPATCH[tc["name"]](a)
+                a, cerr = coerce_args(tc["name"], a)
+                if cerr:
+                    result = cerr
+                elif (tc["name"] == "shell" and APPROVE_GATE
+                        and DESTRUCTIVE_RE.search(a.get("command", ""))):
+                    print(cg("  [!] destructive command — approve? "
+                             "(your next line answers y/n)"))
+                    ans = (INBOX.get() or "").strip().lower()
+                    result = (DISPATCH["shell"](a) if ans in ("y", "yes", "")
+                              else "(skipped: user did not approve)")
+                else:
+                    result = DISPATCH[tc["name"]](a)
             except KeyError:
                 result = f"ERROR: unknown tool '{tc['name']}'"
             except json.JSONDecodeError as e:
@@ -964,6 +1127,8 @@ def main():
                     help="emit one JSON result line (for scripting)")
     ap.add_argument("--think", action="store_true",
                     help="high reasoning_effort (slower, deeper — NCL hard mode)")
+    ap.add_argument("--yes", action="store_true",
+                    help="auto-approve destructive shell commands (skip gate)")
     ap.add_argument("--doctor", action="store_true",
                     help="run self-diagnostics and exit")
     args = ap.parse_args()
@@ -1044,7 +1209,8 @@ def main():
     # Reader thread owns stdin: the user can type the NEXT question while a
     # turn is still streaming. Lines queue up and are answered in order, so
     # an interrupting question never blocks the stream and never gets lost.
-    inbox: queue.Queue = queue.Queue()
+    global APPROVE_GATE
+    APPROVE_GATE = sys.stdin.isatty() and not args.yes
 
     def _reader():
         try:
@@ -1052,14 +1218,14 @@ def main():
                 ln = input(cw("❯ "))
                 while _unclosed(ln):  # multi-line paste: keep reading
                     ln += "\n" + input(cg("   ... "))
-                inbox.put(ln)
+                INBOX.put(ln)
         except (EOFError, KeyboardInterrupt):
-            inbox.put(None)
+            INBOX.put(None)
 
     threading.Thread(target=_reader, daemon=True).start()
     while True:
         try:
-            line = inbox.get()
+            line = INBOX.get()
         except (KeyboardInterrupt, EOFError):
             print()
             break
@@ -1116,6 +1282,8 @@ def main():
                      "  /quit     exit"))
             print(cd("  tip: prefix a task with \"delegate:\" to hand it "
                      "to a fresh-context sub-agent"))
+            print(cd("  bg jobs: shell bg:true starts one; jobs poll/list/kill"))
+            print(cd("  gate:    [!] destructive cmd — your next line is y/n"))
             print(cd("  keys:  Ctrl+V paste (text or image) / "
                      "Ctrl+Y copy last answer / Ctrl+C interrupt turn"))
             continue
