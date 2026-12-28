@@ -23,11 +23,13 @@ import base64
 import io
 import json
 import os
+import queue
 import re
 import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -49,6 +51,8 @@ COMPACT_THRESHOLD = 36   # messages before auto-compaction kicks in
 COMPACT_KEEP = 12        # recent messages kept verbatim through compaction
 TOOL_BUDGET = 24000      # chars of tool output per turn before collapsing
 CONTEXT_WINDOW = 262144   # Strata serves 262K context
+DELEGATE_TIMEOUT = 900    # seconds a sub-agent may run before we cut it loose
+DELEGATE_MAX_DEPTH = 2    # sub-agents may delegate once more, no deeper
 STATS = {"compactions": 0}
 ANSWER_BUF: list[str] = []   # final-answer stream chunks (rendered in box)
 LIVE_STREAM = True           # stream tokens live (REPL and one-shot)
@@ -206,7 +210,7 @@ def banner(model: str, base: str) -> str:
     art = [l.rstrip() for l in (EYE + "\n" + LOGO).split("\n")]
     w = max(len(l) for l in art)
     lines = [cw("  " + l.center(w)) for l in art]
-    lines.append(cw("  ARGUS v0.3.4 — the all-seeing agent harness (stdlib only)"))
+    lines.append(cw("  ARGUS v0.3.5 — the all-seeing agent harness (stdlib only)"))
     lines.append(cd(f"  model={model}  endpoint={base}  "
                     f"skills={n_sk}  memory={n_mem} entries"))
     return "\n".join(lines)
@@ -295,7 +299,7 @@ def _unclosed(s: str) -> bool:
     opening bracket — so contractions (don't, it's) never trigger it.
     """
     stack, q = [], None
-    pairs = {")": "(", "]": "[", "}:": "{"}
+    pairs = {")": "(", "]": "[", "}": "{"}
     for i, ch in enumerate(s):
         if q:
             if ch == q:
@@ -603,9 +607,35 @@ def t_hist(a: dict) -> str:
     return trunc((p.stdout or "") + (p.stderr or "") or "(no matches)")
 
 
+def t_delegate(a: dict) -> str:
+    """Fresh-context sub-agent: own conversation, own tools, own session file.
+    Only its final answer comes back here, so the parent context stays lean."""
+    task = a["task"]
+    depth = int(os.environ.get("ARGUS_DEPTH", "0"))
+    if depth >= DELEGATE_MAX_DEPTH:
+        return "(delegate depth limit reached — solve it in this agent)"
+    me = ROOT / "argus.py"
+    env = dict(os.environ, ARGUS_DEPTH=str(depth + 1))
+    try:
+        pr = subprocess.run([sys.executable, str(me), task, "--json"],
+                            capture_output=True, text=True,
+                            timeout=DELEGATE_TIMEOUT, env=env)
+    except subprocess.TimeoutExpired:
+        return f"(sub-agent timed out after {DELEGATE_TIMEOUT}s)"
+    try:
+        d = json.loads(pr.stdout.strip().splitlines()[-1])
+        u = d.get("usage", {})
+        return (f"[sub-agent done: {u.get('completion_tokens', '?')} completion "
+                f"tokens, session {Path(d['session']).name}]\n"
+                + trunc(d.get("answer", ""), 1500, 3500))
+    except Exception:
+        return trunc((pr.stdout or "") + (pr.stderr or "") or "(sub-agent failed)")
+
+
 DISPATCH = {"shell": t_shell, "read_file": t_read, "write_file": t_write,
             "search": t_search, "load_skill": t_skill, "remember": t_remember,
-            "run_python": t_python, "search_history": t_hist}
+            "run_python": t_python, "search_history": t_hist,
+            "delegate": t_delegate}
 
 
 def _schema(name, desc, props, required):
@@ -650,6 +680,13 @@ TOOLS = [
             "a pattern. Use to recall earlier decisions or facts.",
             {"pattern": {"type": "string"}, "limit": {"type": "integer"}},
             ["pattern"]),
+    _schema("delegate", "Hand a SELF-CONTAINED subtask to a fresh-context "
+            "sub-agent (same tools, own conversation). Returns only its final "
+            "answer. Use for research, scraping, bulk file work — not quick "
+            "checks; the point is keeping THIS context small.",
+            {"task": {"type": "string",
+                      "description": "full task spec: goal, inputs, expected output"}},
+            ["task"]),
 ]
 
 
@@ -695,6 +732,7 @@ indentation and blank lines.
 - Batch: prefer ONE run_python call (helpers sh/read/grep/remember) for 3+
   related checks, or ONE shell call chaining commands (&&, ;) — never many
   round-trips.
+- delegate: hand a self-contained subtask (research, scraping, bulk file work) to a fresh-context sub-agent; only its final answer returns here.
 - If you say you wrote or changed a file, you must have actually called the
   tool this turn. A claim about a write is a claim about a tool call.
 - Tool output is truncated head+tail at 4000 chars. If you need the middle, \
@@ -980,6 +1018,7 @@ def main():
         return
 
     # REPL
+    readline = None
     try:
         import readline  # noqa: F401  (history + line editing)
         # Hermes-style keybindings: Ctrl+V / Ctrl+Y insert sentinels the
@@ -989,25 +1028,43 @@ def main():
             readline.parse_and_bind("bind -s ^v @@paste@@")
             readline.parse_and_bind("bind -s ^y @@copy@@")
         else:
-            readline.parse_and_bind('"\\C-v": "@@paste@@"')
-            readline.parse_and_bind('"\\C-y": "@@copy@@"')
+            readline.parse_and_bind(r'"\C-v": "@@paste@@"')
+            readline.parse_and_bind(r'"\C-y": "@@copy@@"')
+        hist = SESSIONS_DIR / ".repl-history"
+        try:
+            readline.read_history_file(str(hist))
+        except (OSError, ValueError):
+            pass  # first run / empty file
+        readline.set_history_length(500)
     except ImportError:
         pass
     print(banner(model, base))
     print(cd(f"  session: {sess}   (/quit to exit, /compact to compact now)"))
     print(cg("Welcome to Argus! Type your message or /help for commands."))
+    # Reader thread owns stdin: the user can type the NEXT question while a
+    # turn is still streaming. Lines queue up and are answered in order, so
+    # an interrupting question never blocks the stream and never gets lost.
+    inbox: queue.Queue = queue.Queue()
+
+    def _reader():
+        try:
+            while True:
+                ln = input(cw("❯ "))
+                while _unclosed(ln):  # multi-line paste: keep reading
+                    ln += "\n" + input(cg("   ... "))
+                inbox.put(ln)
+        except (EOFError, KeyboardInterrupt):
+            inbox.put(None)
+
+    threading.Thread(target=_reader, daemon=True).start()
     while True:
         try:
-            line = input(cw("❯ "))
-        except (EOFError, KeyboardInterrupt):
+            line = inbox.get()
+        except (KeyboardInterrupt, EOFError):
             print()
             break
-        while _unclosed(line):  # multi-line paste: keep reading
-            try:
-                line += "\n" + input(cg("   ... "))
-            except (EOFError, KeyboardInterrupt):
-                print()
-                break
+        if line is None:
+            break
         line = line.strip()
         if not line:
             continue
@@ -1057,6 +1114,8 @@ def main():
                      "  /copy     copy last answer to clipboard\n"
                      "  /img      attach clipboard image (OCR if tesseract)\n"
                      "  /quit     exit"))
+            print(cd("  tip: prefix a task with \"delegate:\" to hand it "
+                     "to a fresh-context sub-agent"))
             print(cd("  keys:  Ctrl+V paste (text or image) / "
                      "Ctrl+Y copy last answer / Ctrl+C interrupt turn"))
             continue
@@ -1064,6 +1123,10 @@ def main():
             break
         try:
             answer, steps, usage, el = run(line)
+            if (usage.get("prompt_tokens", 0) / CONTEXT_WINDOW > 0.80
+                    and len(msgs) > COMPACT_THRESHOLD
+                    and compact(base, key, model, msgs)):
+                print(cd("  [context heavy — compacted older history]"))
             print(status_line(model, usage, steps, el))
         except KeyboardInterrupt:
             print()
@@ -1074,6 +1137,11 @@ def main():
                 print("copied last answer to clipboard")
             else:
                 print("clipboard copy failed (need wl-copy, xclip or OSC 52)")
+    if readline is not None:
+        try:
+            readline.write_history_file(str(SESSIONS_DIR / ".repl-history"))
+        except (OSError, ValueError):
+            pass
     fh.close()
 
 
