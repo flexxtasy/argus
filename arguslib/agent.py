@@ -1,6 +1,7 @@
 """Argus — agent."""
 
 import argparse
+import concurrent.futures
 import json
 
 import re
@@ -228,6 +229,25 @@ def exec_tool(name, a, overrides=None, ask_fn=None, gate=False):
     return DISPATCH[name](a), True
 
 
+def _run_tool_call(tc, overrides, ask_fn):
+    """Parse args + gate + dispatch ONE tool call. Returns the result string;
+    never raises (tool-level crashes become ERROR: strings)."""
+    try:
+        a = json.loads(tc["args"]) if tc["args"].strip() else {}
+        a, cerr = coerce_args(tc["name"], a)
+        if cerr:
+            return cerr
+        result, _ran = exec_tool(tc["name"], a, overrides, ask_fn,
+                                 S.APPROVE_GATE)
+        return result
+    except KeyError:
+        return f"ERROR: unknown tool '{tc['name']}'"
+    except json.JSONDecodeError as e:
+        return f"ERROR: bad JSON args ({e}). Retry the call."
+    except Exception as e:  # tool-level crash should not kill the turn
+        return f"ERROR: {type(e).__name__}: {e}"
+
+
 def run_turn(base, key, model, messages, max_steps=MAX_STEPS, quiet=False,
              session_fh=None, think=False, system_extra="", overrides=None,
              ask_fn=None):
@@ -276,24 +296,23 @@ def run_turn(base, key, model, messages, max_steps=MAX_STEPS, quiet=False,
         if session_fh:
             session_fh.write(json.dumps(messages[-1]) + "\n")
             session_fh.flush()
-        for tc in calls:
-            if not quiet:
+        if not quiet:
+            for tc in calls:
                 arg_preview = tc["args"][:120].replace("\n", " ")
                 print(cg(f"  -> {tc['name']}: {arg_preview}"))
-            try:
-                a = json.loads(tc["args"]) if tc["args"].strip() else {}
-                a, cerr = coerce_args(tc["name"], a)
-                if cerr:
-                    result = cerr
-                else:
-                    result, _ran = exec_tool(tc["name"], a, overrides,
-                                             ask_fn, S.APPROVE_GATE)
-            except KeyError:
-                result = f"ERROR: unknown tool '{tc['name']}'"
-            except json.JSONDecodeError as e:
-                result = f"ERROR: bad JSON args ({e}). Retry the call."
-            except Exception as e:  # tool-level crash should not kill the turn
-                result = f"ERROR: {type(e).__name__}: {e}"
+        # Multiple tool calls in one turn run concurrently (threads); results
+        # are collected in the model's original call order. One call -> plain
+        # sequential path. The shell's cwd state file is guarded by
+        # tools.SHELL_LOCK, so concurrent shell calls just serialize.
+        if len(calls) == 1:
+            results = [_run_tool_call(calls[0], overrides, ask_fn)]
+        else:
+            with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(len(calls), 8)) as ex:
+                futs = [ex.submit(_run_tool_call, tc, overrides, ask_fn)
+                        for tc in calls]
+                results = [f.result() for f in futs]
+        for tc, result in zip(calls, results):
             messages.append({"role": "tool", "tool_call_id": tc["id"],
                              "content": result})
             if session_fh:

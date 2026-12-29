@@ -13,6 +13,8 @@ import subprocess
 
 import sys
 
+import threading
+
 import time
 
 import urllib.error
@@ -33,6 +35,33 @@ def trunc(s: str, head: int = TRUNC_HEAD, tail: int = TRUNC_TAIL) -> str:
         return s
     return (s[:head] + f"\n...[{len(s) - head - tail} chars truncated]...\n"
             + s[-tail:])
+
+
+SHELL_LOCK = threading.Lock()   # serialize shell calls (shared cwd state)
+
+
+def _cwd_state() -> Path:
+    """Path of the persisted shell cwd (under the sessions dir, resolved at
+    call time so tests can patch tools.SESSIONS_DIR)."""
+    return SESSIONS_DIR / "shell-cwd.txt"
+
+
+def _shell_cwd() -> str:
+    """Read the persisted cwd; empty string if missing or no longer a dir."""
+    try:
+        p = _cwd_state().read_text(errors="replace").strip()
+    except OSError:
+        return ""
+    return p if p and Path(p).is_dir() else ""
+
+
+def _unbuffered(cmd: str) -> str:
+    """Line-buffer the child's stdout/stderr (fixes empty/sparse bg log
+    files when the child block-buffers into a file instead of a tty).
+    stdbuf is a no-op when unavailable or unsupported by the binary."""
+    if shutil.which("stdbuf"):
+        return "stdbuf -oL -eL sh -c " + shlex.quote(cmd)
+    return cmd
 
 
 def coerce_args(name: str, args: dict):
@@ -78,31 +107,43 @@ def coerce_args(name: str, args: dict):
 
 
 def t_shell(a: dict) -> str:
+    """Run a bash command. The cwd persists between calls: it is stored in
+    sessions/shell-cwd.txt, we cd into it before running, and the command's
+    own final $PWD is written back (via the wrapper below). Shell calls are
+    serialized on SHELL_LOCK so the state file can't race."""
     cmd = a.get("command", "")
     timeout = min(int(a.get("timeout") or SHELL_TIMEOUT), 600)
-
-    if a.get("bg"):
-        with JOBS_LOCK:
-            S.JOB_SEQ += 1
-            jid = S.JOB_SEQ
-        jdir = SESSIONS_DIR / "jobs"
-        jdir.mkdir(exist_ok=True)
-        lf = (jdir / f"{jid}.log").open("w")
-        p = subprocess.Popen(cmd, shell=True, stdout=lf,
-                             stderr=subprocess.STDOUT, text=True, cwd=str(ROOT))
-        JOBS[jid] = {"proc": p, "cmd": cmd, "file": lf, "t0": time.time()}
-        return f"[bg job {jid} started: {cmd[:100]}]"
-    try:
-        p = subprocess.run(cmd, shell=True, capture_output=True, text=True,
-                           timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return f"(timed out after {timeout}s)"
-    out = p.stdout or ""
-    if p.stderr:
-        out += ("\n[stderr]\n" + p.stderr)
-    if not out.strip():
-        out = f"(exit {p.returncode}, no output)"
-    return trunc(out)
+    with SHELL_LOCK:
+        state = _cwd_state()
+        cwd = _shell_cwd()
+        prefix = f"cd {shlex.quote(cwd)} 2>/dev/null; " if cwd else ""
+        pcmd = prefix + _unbuffered(cmd)
+        if a.get("bg"):
+            with JOBS_LOCK:
+                S.JOB_SEQ += 1
+                jid = S.JOB_SEQ
+            jdir = SESSIONS_DIR / "jobs"
+            jdir.mkdir(exist_ok=True)
+            lf = (jdir / f"{jid}.log").open("w")
+            p = subprocess.Popen(pcmd, shell=True, stdout=lf,
+                                 stderr=subprocess.STDOUT, text=True,
+                                 cwd=cwd or str(ROOT))
+            JOBS[jid] = {"proc": p, "cmd": cmd, "file": lf, "t0": time.time()}
+            return f"[bg job {jid} started: {cmd[:100]}]"
+        state.parent.mkdir(parents=True, exist_ok=True)
+        wrapped = (pcmd + '; __rc=$?; printf \'%s\\n\' "$PWD" > '
+                   + shlex.quote(str(state)) + '; exit $__rc')
+        try:
+            p = subprocess.run(wrapped, shell=True, capture_output=True,
+                               text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return f"(timed out after {timeout}s)"
+        out = p.stdout or ""
+        if p.stderr:
+            out += ("\n[stderr]\n" + p.stderr)
+        if not out.strip():
+            out = f"(exit {p.returncode}, no output)"
+        return trunc(out)
 
 
 def t_jobs(a: dict) -> str:
@@ -125,11 +166,15 @@ def t_jobs(a: dict) -> str:
         return f"job {jid} terminated"
     if j["proc"].poll() is None:
         return f"job {jid} still running ({time.time() - j['t0']:.0f}s)"
+    rc = j["proc"].returncode
+    log = Path(j["file"].name)
     j["file"].close()
-    text = Path(j["file"].name).read_text(errors="replace")
+    text = log.read_text(errors="replace")
     del JOBS[jid]
-    return (f"job {jid} exit {j['proc'].returncode}\n"
-            + trunc(text or "(no output)"))
+    tail = [l for l in text.splitlines() if l.strip()][-2:]
+    out = f"job {jid}: done, exit {rc}\n"
+    out += ("last lines:\n" + "\n".join(tail)) if tail else "(no output)"
+    return out + f"\n(full log: {log})"
 
 
 NMAP_PROFILES = {"top1000": [], "full": ["-p-"],

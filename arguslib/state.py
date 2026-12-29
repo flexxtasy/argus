@@ -42,10 +42,18 @@ SHELL_TIMEOUT = 120
 MAX_STEPS = 30
 
 
-MEMORY_MAX_LINES = 200
+def _env_int(name, default):
+    """Int config: env var wins, else the module default. Bad values fall back."""
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return int(default)
 
 
-MEMORY_KEEP_LINES = 150
+MEMORY_MAX_LINES = _env_int("ARGUS_MEMORY_MAX", 200)
+
+
+MEMORY_KEEP_LINES = min(_env_int("ARGUS_MEMORY_KEEP", 150), MEMORY_MAX_LINES)
 
 
 COMPACT_THRESHOLD = 36   # messages before auto-compaction kicks in
@@ -143,3 +151,62 @@ def policy_for(tool_name, overrides=None):
         if v in ("allow", "ask", "deny"):
             return v
     return POLICIES.get(tool_name, "allow")
+
+
+def _memory_key(line: str) -> str:
+    """Dedupe key for one JSONL memory line: the parsed 'text' field when
+    the line is parseable JSON, else the stripped raw line."""
+    try:
+        return json.loads(line).get("text", line.strip())
+    except (json.JSONDecodeError, AttributeError):
+        return line.strip()
+
+
+def prune_memory(path=None) -> list:
+    """Prune memory.jsonl: drop exact-duplicate texts (keeping the newest
+    occurrence, order otherwise preserved) and cap the file by dropping the
+    oldest entries when it exceeds MEMORY_MAX_LINES (survivors: the newest
+    MEMORY_KEEP_LINES). Writes back only when something changed.
+    Returns the surviving raw JSONL lines (newest last)."""
+    p = Path(path) if path is not None else MEMORY_FILE
+    if not p.exists():
+        return []
+    lines = [l for l in p.read_text(errors="replace").splitlines() if l.strip()]
+    changed = False
+    # dedupe: last occurrence of each text wins, at its (newest) position
+    pos: dict = {}
+    for i, l in enumerate(lines):
+        pos[_memory_key(l)] = i
+    if len(pos) != len(lines):
+        keep = sorted(pos.values())
+        lines = [lines[i] for i in keep]
+        changed = True
+    # cap: keep the newest MEMORY_KEEP_LINES when over MEMORY_MAX_LINES
+    if len(lines) > MEMORY_MAX_LINES:
+        lines = lines[-MEMORY_KEEP_LINES:]
+        changed = True
+    if changed:
+        p.write_text("\n".join(lines) + "\n")
+    return lines
+
+
+def load_memory(path=None, prune: bool = True) -> list:
+    """Canonical memory loader for prompt injection: prunes the file
+    (write-back) so the injected tail shrinks over time, then returns the
+    surviving raw JSONL lines. Signatures stay backward compatible; agents
+    and tools keep reading MEMORY_FILE directly."""
+    p = Path(path) if path is not None else MEMORY_FILE
+    if prune:
+        return prune_memory(p)
+    if p.exists():
+        return p.read_text(errors="replace").splitlines()
+    return []
+
+
+# Best-effort prune at import: every process starts from a compacted memory,
+# so read_memory_tail()/memory_tail() in agent.py inject a shrunken file
+# without needing an edit there. Silent on failure (immutable store, perms).
+try:
+    prune_memory()
+except OSError:
+    pass

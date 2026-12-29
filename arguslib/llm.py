@@ -51,6 +51,25 @@ def get_config(args) -> tuple[str, str, str]:
     return base, key, model
 
 
+# ---- retry + cheap-model config (keys from the config file; see configure) ----
+RETRY_MAX = 3            # retries AFTER the first attempt (config: retry_max)
+RETRY_BACKOFF = 2.0      # base seconds; sleep = retry_backoff * 2**n (config: retry_backoff)
+CHEAP_MODEL = ""         # smaller local model for compaction (config: cheap_model)
+
+
+def configure(cfg: dict | None) -> None:
+    """Apply a config dict (as returned by S.get_config_file) to llm settings:
+    retry_max, retry_backoff, cheap_model.  Unknown keys are ignored."""
+    global RETRY_MAX, RETRY_BACKOFF, CHEAP_MODEL
+    cfg = cfg or {}
+    if cfg.get("retry_max") is not None:
+        RETRY_MAX = int(cfg["retry_max"])
+    if cfg.get("retry_backoff") is not None:
+        RETRY_BACKOFF = float(cfg["retry_backoff"])
+    if cfg.get("cheap_model") is not None:
+        CHEAP_MODEL = str(cfg["cheap_model"]).strip()
+
+
 def _post(base: str, key: str, payload: dict):
     req = urllib.request.Request(
         base + "/chat/completions",
@@ -61,9 +80,21 @@ def _post(base: str, key: str, payload: dict):
     return urllib.request.urlopen(req, timeout=600)
 
 
-def chat(base: str, key: str, model: str, messages: list, tools: list,
-         stream: bool = True, think: bool = False):
-    """One completion call. Returns (content, tool_calls, usage)."""
+def chat(base: str, key: str, model: str, messages: list, tools=None,
+         stream: bool = True, think: bool = False,
+         cfg: dict | None = None, role: str = "main"):
+    """One completion call. Returns (content, tool_calls, usage).
+
+    Retries up to RETRY_MAX times with exponential backoff
+    (RETRY_BACKOFF * 2**n) on HTTP 429, HTTP 5xx, connection errors, and
+    empty responses; fails fast on other 4xx (incl. auth).  An optional cfg
+    dict is applied once via configure().  role="compact" routes the call to
+    CHEAP_MODEL when one is configured, else falls back to the main model.
+    """
+    if cfg:
+        configure(cfg)
+    if role == "compact" and CHEAP_MODEL:
+        model = CHEAP_MODEL
     S.ANSWER_BUF.clear()
     payload: dict = {"model": model, "messages": messages, "stream": stream}
     if tools:
@@ -74,25 +105,40 @@ def chat(base: str, key: str, model: str, messages: list, tools: list,
         payload["stream_options"] = {"include_usage": True}
 
     last_err: Exception | None = None
-    for attempt in range(3):
+    for attempt in range(RETRY_MAX + 1):
         try:
             with _post(base, key, payload) as r:
-                return _parse_stream(r) if stream else _parse_one(r)
+                result = _parse_stream(r) if stream else _parse_one(r)
+            if not result[0] and not result[1] and attempt < RETRY_MAX:
+                last_err = ValueError("empty response")
+                time.sleep(RETRY_BACKOFF * (2 ** attempt))
+                continue
+            return result
         except urllib.error.HTTPError as e:
             body = e.read().decode(errors="replace")[:400]
-            if e.code >= 500 and attempt < 2:
+            if (e.code == 429 or e.code >= 500) and attempt < RETRY_MAX:
                 last_err = e
-                time.sleep(2 * (attempt + 1))
+                time.sleep(RETRY_BACKOFF * (2 ** attempt))
                 continue
             raise SystemExit(f"argus: HTTP {e.code}: {body}")
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
-            if attempt < 2:
+        except (urllib.error.URLError, TimeoutError, ConnectionResetError) as e:
+            if attempt < RETRY_MAX:
                 last_err = e
-                time.sleep(2 * (attempt + 1))
+                time.sleep(RETRY_BACKOFF * (2 ** attempt))
                 continue
             raise SystemExit(f"argus: endpoint unreachable ({e}). "
                              f"Is the model server up? base={base}")
     raise SystemExit(f"argus: retries exhausted ({last_err})")
+
+
+def chat_compact(base: str, key: str, model: str, messages: list,
+                 tools=None, **kw):
+    """Completion call meant for summarization/compaction: streams off by
+    default and routes to CHEAP_MODEL when one is configured (else the main
+    model).  Lets agent.py opt in without knowing model names."""
+    kw.setdefault("stream", False)
+    kw.pop("role", None)
+    return chat(base, key, model, messages, tools or [], role="compact", **kw)
 
 
 def _parse_stream(resp):

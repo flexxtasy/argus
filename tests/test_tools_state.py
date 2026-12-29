@@ -165,5 +165,88 @@ class TestPolicyFallbacks(unittest.TestCase):
         self.assertEqual(S.policy_for("nonexistent_tool"), "allow")
 
 
+
+class TestPruneMemory(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.memfile = Path(self.tmp.name) / "memory.jsonl"
+
+    def write_lines(self, *texts):
+        rows = []
+        for i, t in enumerate(texts):
+            rows.append(json.dumps({"ts": f"2026-01-01T00:00:{i:02d}+00:00",
+                                    "text": t}))
+        self.memfile.write_text("\n".join(rows) + "\n")
+        return len(rows)
+
+    def texts(self, lines):
+        return [json.loads(l)["text"] for l in lines]
+
+    def test_dedupe_keeps_newest(self):
+        self.write_lines("ip is 1.1.1.1", "pi-hole at .2", "ip is 1.1.1.1")
+        before = self.memfile.read_text()
+        out = S.prune_memory(self.memfile)
+        self.assertEqual(self.texts(out), ["pi-hole at .2", "ip is 1.1.1.1"])  # newest occurrence wins, order preserved
+        # the SURVIVING line is the newer one (line 3, ts 00:00:02)
+        self.assertIn("00:00:02", self.memfile.read_text())
+        self.assertNotIn("00:00:00", self.memfile.read_text())
+        # file actually rewritten
+        self.assertEqual(self.memfile.read_text().count("\n"), 2)
+
+    def test_no_duplicates_no_rewrite(self):
+        self.write_lines("a", "b", "c")
+        st = self.memfile.stat()
+        out = S.prune_memory(self.memfile)
+        self.assertEqual(self.texts(out), ["a", "b", "c"])
+        st2 = self.memfile.stat()
+        self.assertEqual((st.st_mtime_ns, st.st_size),
+                         (st2.st_mtime_ns, st2.st_size))
+
+    def test_cap_drops_oldest(self):
+        self.write_lines("f1", "f2", "f3", "f4", "f5")
+        with mock.patch.object(S, "MEMORY_MAX_LINES", 5), \
+             mock.patch.object(S, "MEMORY_KEEP_LINES", 3):
+            # add two more -> 7 lines, over the 5 cap -> trim to newest 3
+            with self.memfile.open("a") as fh:
+                fh.write(json.dumps({"ts": "x", "text": "f6"}) + "\n")
+                fh.write(json.dumps({"ts": "y", "text": "f7"}) + "\n")
+            out = S.prune_memory(self.memfile)
+        self.assertEqual(self.texts(out), ["f5", "f6", "f7"])
+
+    def test_missing_file(self):
+        self.assertEqual(S.prune_memory(Path(self.tmp.name) / "nope.jsonl"), [])
+        self.assertEqual(S.load_memory(Path(self.tmp.name) / "nope.jsonl"), [])
+
+    def test_blank_lines_dropped(self):
+        self.memfile.write_text('{"ts":"1","text":"a"}\n\n\n{"ts":"2","text":"b"}\n')
+        out = S.prune_memory(self.memfile)
+        self.assertEqual(self.texts(out), ["a", "b"])
+
+    def test_raw_nonjson_dedupe(self):
+        # unparseable lines dedupe on the stripped raw text
+        self.memfile.write_text("dup line\nother\ndup line\n")
+        out = S.prune_memory(self.memfile)
+        self.assertEqual(out, ["other", "dup line"])
+
+    def test_load_memory_prunes_by_default(self):
+        self.write_lines("x", "x")
+        out = S.load_memory(self.memfile)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(len(self.memfile.read_text().splitlines()), 1)
+
+    def test_load_memory_no_prune(self):
+        self.write_lines("x", "x")
+        out = S.load_memory(self.memfile, prune=False)
+        self.assertEqual(len(out), 2)  # file untouched, dupes intact
+
+    def test_env_override(self):
+        import os
+        self.assertEqual(S._env_int("ARGUS_MEMORY_MAX_NOPE", 200), 200)
+        with mock.patch.dict(os.environ, {"ARGUS_MEMORY_MAX": "10"}):
+            self.assertEqual(S._env_int("ARGUS_MEMORY_MAX", 200), 10)
+        with mock.patch.dict(os.environ, {"ARGUS_MEMORY_MAX": "junk"}):
+            self.assertEqual(S._env_int("ARGUS_MEMORY_MAX", 200), 200)
+
+
 if __name__ == "__main__":
     unittest.main()

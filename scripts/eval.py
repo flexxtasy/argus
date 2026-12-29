@@ -49,6 +49,21 @@ PROMPTS = [
         "prompt": "remember that the eval marker is zebra-42",
         "checks": [r"zebra-42"],
     },
+    {
+        "name": "pi-hole",
+        "prompt": "identify what runs on pi-hole-container in the homelab",
+        "checks": [r"pi-?hole", r"dnsmasq"],
+    },
+    {
+        "name": "docker-host",
+        "prompt": "where does docker-host's media land — trace the path",
+        "checks": [r"docker-?vm", r"proxmox_media"],
+    },
+    {
+        "name": "myhost-fallback",
+        "prompt": "nmap myhost -Pn",
+        "checks": [r"\b50000\b"],
+    },
 ]
 
 
@@ -89,11 +104,14 @@ def run_argus(prompt):
     }
 
 
+HERMES = str(Path.home() / ".local" / "bin" / "hermes")
+
+
 def run_hermes(prompt):
     t0 = time.time()
     try:
         proc = subprocess.run(
-            ["hermes", "-z", prompt],
+            ["%HOME%/.local/bin/hermes", "-z", prompt],
             capture_output=True, text=True, timeout=TIMEOUT)
     except FileNotFoundError:
         return {"runner": "hermes", "elapsed": 0.0, "exit": None,
@@ -117,6 +135,13 @@ def run_hermes(prompt):
     }
 
 
+def extract_facts(answer):
+    """Numeric tokens (ports/versions) from an answer, e.g. 22 53 50000."""
+    if not isinstance(answer, str):
+        return set()
+    return set(re.findall(r"\b\d{2,5}\b", answer))
+
+
 def check_answer(answer, checks):
     """All checks pass iff answer is a str and every regex matches
     case-insensitively."""
@@ -136,6 +161,9 @@ def main():
                     help="run only this prompt name (repeatable)")
     ap.add_argument("--with-hermes", action="store_true",
                     help="also run each prompt through hermes -z")
+    ap.add_argument("--verify", action="store_true",
+                    help="cross-check each case against hermes; record "
+                         "fact overlap under 'verify' (skipped on failure)")
     args = ap.parse_args()
 
     prompts = PROMPTS
@@ -163,6 +191,18 @@ def main():
                      "parsed": False, "answer": None, "steps": None,
                      "prompt_tokens": None, "completion_tokens": None,
                      "stderr_tail": f"timed out after {TIMEOUT}s"}
+            verify = None
+            if args.verify and runner == "argus":
+                try:
+                    hr = run_hermes(p["prompt"])
+                    if hr["parsed"] and hr["exit"] == 0 and hr["answer"]:
+                        overlap = extract_facts(r["answer"]) & \
+                                  extract_facts(hr["answer"])
+                        verify = sorted(overlap, key=int)
+                    else:
+                        verify = "skipped"
+                except (subprocess.TimeoutExpired, OSError):
+                    verify = "skipped"
             passes = check_answer(r["answer"], p["checks"])
             rec = {
                 "ts": datetime.now(timezone.utc).isoformat(),
@@ -177,6 +217,8 @@ def main():
                 "elapsed": r["elapsed"],
                 "parsed": r["parsed"],
             }
+            if verify is not None:
+                rec["verify"] = verify
             if r["stderr_tail"]:
                 rec["stderr_tail"] = r["stderr_tail"]
             with RESULTS.open("a") as fh:
@@ -195,6 +237,10 @@ def main():
               f"{fmt(rec['steps']):>5} {fmt(rec['prompt_tokens']):>7} "
               f"{fmt(rec['completion_tokens']):>7} "
               f"{fmt(rec['elapsed']) + 's':>7}  {fmt(rec['exit'])}")
+        if "verify" in rec:
+            v = rec["verify"]
+            print(f"{'':<16} {'':<7} verify: "
+                  f"{', '.join(v) if v != 'skipped' else 'skipped'}")
         if not rec["pass"] and not rec["parsed"]:
             note = r.get("stderr_tail") or "JSON line unparseable"
             print(f"{'':<16} {'':<7} note: {note}")
