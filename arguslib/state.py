@@ -51,6 +51,15 @@ COMPACT_THRESHOLD = 36   # messages before auto-compaction kicks in
 COMPACT_KEEP = 12        # recent messages kept verbatim through compaction
 
 
+COMPACT_TOKENS = 120_000  # prompt-token trigger: compact before the window fills up
+
+
+CHARS_PER_TOKEN = 4       # rough estimator for the cold start (no usage yet)
+
+
+SUMMARY_MARK = "[Summary of earlier turns, provided for context.]"
+
+
 TOOL_BUDGET = 24000      # chars of tool output per turn before collapsing
 
 

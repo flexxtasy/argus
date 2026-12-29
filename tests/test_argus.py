@@ -250,3 +250,98 @@ class TestConfigFile(unittest.TestCase):
             cfgp = Path(d) / "config.json"
             cfgp.write_text("not json{")
             self.assertEqual(get_config_file(cfgp), {})
+
+
+# ---- compaction tests (token trigger + marker-persisted resume) ----
+from arguslib import agent as agent_mod
+from arguslib.agent import compact, load_session
+from arguslib.state import COMPACT_THRESHOLD, COMPACT_TOKENS, SUMMARY_MARK as MARK
+
+
+class TestCompaction(unittest.TestCase):
+    def _msgs(self, pairs):
+        m = [{"role": "system", "content": "sys"}]
+        for i in range(pairs):
+            m.append({"role": "user", "content": f"u{i}" + "x" * 50})
+            m.append({"role": "assistant", "content": f"a{i}"})
+        return m
+
+    def test_count_guard_blocks_short_history(self):
+        def chat(*a, **k):
+            return "SUM", [], {}
+        old = agent_mod.chat
+        agent_mod.chat = chat
+        try:
+            self.assertFalse(compact("b", "k", "m", self._msgs(4)))
+        finally:
+            agent_mod.chat = old
+
+    def test_compact_writes_marker_to_session_file(self):
+        tmp = Path(tempfile.mkdtemp()) / "s.jsonl"
+
+        def chat(*a, **k):
+            return "SUM", [], {}
+        old = agent_mod.chat
+        agent_mod.chat = chat
+        try:
+            with open(tmp, "w") as fh:
+                did = compact("b", "k", "m", self._msgs(20), fh)
+        finally:
+            agent_mod.chat = old
+        self.assertTrue(did)
+        rows = [json.loads(l) for l in open(tmp)]
+        self.assertEqual(rows[0], {"role": "user", "content": MARK})
+        self.assertEqual(rows[1]["content"], "SUM")
+
+    def test_token_trigger_fires_on_short_but_huge_window(self):
+        # 22 messages, tiny content: the count trigger would NOT fire, but
+        # the recorded prompt tokens from the previous call blow COMPACT_TOKENS.
+        tmp = Path(tempfile.mkdtemp()) / "s.jsonl"
+        fh = open(tmp, "w")
+        n = 0
+
+        def chat(base, key, model, messages, tools=None, stream=False,
+                 think=False):
+            nonlocal n
+            n += 1
+            if n == 1:   # step 1: emit a tool call so step 2 re-checks
+                return ("", [{"id": "t1", "name": "shell", "args": "{}"}],
+                        {"prompt_tokens": COMPACT_TOKENS + 5000,
+                         "completion_tokens": 10})
+            if n == 2:   # the summarisation call
+                return "SUM", [], {}
+            return "done", [], {"prompt_tokens": 100,
+                                "completion_tokens": 5}
+
+        old_chat, old_exec = agent_mod.chat, agent_mod.exec_tool
+        before = S.STATS["compactions"]
+        agent_mod.chat, agent_mod.exec_tool = chat, lambda *a, **k: ("ok", True)
+        try:
+            answer, steps, usage = agent_mod.run_turn(
+                "b", "k", "m", self._msgs(10), max_steps=3,
+                quiet=True, session_fh=fh)
+        finally:
+            agent_mod.chat, agent_mod.exec_tool = old_chat, old_exec
+            fh.close()
+        self.assertEqual(answer, "done")
+        self.assertEqual(S.STATS["compactions"], before + 1)
+        rows = [json.loads(l) for l in open(tmp)]
+        self.assertTrue(any(r.get("content") == MARK for r in rows))
+
+    def test_load_session_resumes_after_last_marker(self):
+        tmp = Path(tempfile.mkdtemp()) / "s.jsonl"
+        rows = ([{"role": "user", "content": "old"}]
+                + [{"role": "user", "content": MARK},
+                   {"role": "assistant", "content": "sum1"}]
+                + [{"role": "user", "content": "mid"}]
+                + [{"role": "user", "content": MARK},
+                   {"role": "assistant", "content": "sum2"},
+                   {"role": "user", "content": "new"}])
+        with open(tmp, "w") as f:
+            for r in rows:
+                f.write(json.dumps(r) + "\n")
+        msgs = load_session(tmp)
+        self.assertEqual(msgs[0]["content"], MARK)
+        self.assertEqual(msgs[1]["content"], "sum2")
+        self.assertEqual(msgs[-1]["content"], "new")
+        self.assertNotIn("old", [m.get("content") for m in msgs])

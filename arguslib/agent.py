@@ -25,7 +25,7 @@ from arguslib.llm import chat, get_config
 
 from arguslib.render import _attach_image, _do_copy, _do_paste, _rule_bottom, _rule_top, _sline, _unclosed, banner, cd, cg, cw, status_line
 
-from arguslib.state import COMPACT_KEEP, COMPACT_THRESHOLD, CONTEXT_WINDOW, DESTRUCTIVE_RE, INBOX, LIVE_STREAM, MAX_STEPS, MEMORY_FILE, SESSIONS_DIR, SKILLS_DIR, STATS, TOOL_BUDGET, policy_for
+from arguslib.state import CHARS_PER_TOKEN, COMPACT_KEEP, COMPACT_THRESHOLD, COMPACT_TOKENS, CONTEXT_WINDOW, DESTRUCTIVE_RE, INBOX, LIVE_STREAM, MAX_STEPS, MEMORY_FILE, SESSIONS_DIR, SKILLS_DIR, STATS, SUMMARY_MARK, TOOL_BUDGET, policy_for
 
 from arguslib.tools import DISPATCH, TOOLS, coerce_args
 
@@ -121,12 +121,15 @@ def trim_turn_tools(messages):
         m["content"] = TOOL_PLACEHOLDER
 
 
-def compact(base, key, model, messages):
+def compact(base, key, model, messages, session_fh=None, force=False):
     """Summarize older turns instead of dropping them (Lyla's
     _compact_history). Previous summaries fold into the new one, so it can
-    repeat indefinitely without losing the earliest context."""
-    if len(messages) < COMPACT_THRESHOLD:
-        return False
+    repeat indefinitely without losing the earliest context.
+
+    force=True skips the message-count guard (the token trigger can fire on
+    a short-but-huge window).  When session_fh is given, the summary pair is
+    ALSO appended to the session file behind SUMMARY_MARK, so a later
+    --resume replays the summary instead of the pre-compaction history."""
     keep = messages[-COMPACT_KEEP:]
     while keep and keep[0].get("role") != "user":
         keep.pop(0)
@@ -145,11 +148,14 @@ def compact(base, key, model, messages):
         return False
     if not summary.strip():
         return False
-    messages[:] = [messages[0],
-                   {"role": "user",
-                    "content": "[Summary of earlier turns, provided for context.]"},
-                   {"role": "assistant", "content": summary}] + keep
+    marker = {"role": "user", "content": SUMMARY_MARK}
+    messages[:] = ([messages[0], marker,
+                    {"role": "assistant", "content": summary}] + keep)
     STATS["compactions"] += 1
+    if session_fh:
+        for rec in (marker, {"role": "assistant", "content": summary}):
+            session_fh.write(json.dumps(rec) + "\n")
+        session_fh.flush()
     return True
 
 
@@ -181,14 +187,19 @@ def run_turn(base, key, model, messages, max_steps=MAX_STEPS, quiet=False,
              session_fh=None, think=False, system_extra="", overrides=None,
              ask_fn=None):
     usage = {"prompt_tokens": 0, "completion_tokens": 0}
+    last_prompt = 0
     steps = 0
     boxed = LIVE_STREAM and not quiet
     if boxed:
         print(_rule_top())
     while steps < max_steps:
         steps += 1
-        if len(messages) >= COMPACT_THRESHOLD:
-            if compact(base, key, model, messages) and not quiet:
+        est = (last_prompt or
+               sum(len(m.get("content") or "") for m in messages)
+               // CHARS_PER_TOKEN)
+        if len(messages) >= COMPACT_THRESHOLD or est >= COMPACT_TOKENS:
+            if compact(base, key, model, messages, session_fh,
+                       est >= COMPACT_TOKENS) and not quiet:
                 print(cg("  [compacted older history to keep tokens lean]"))
         sysmsg = {"role": "system", "content": system_prompt(system_extra)}
         if messages and messages[0].get("role") == "system":
@@ -198,6 +209,7 @@ def run_turn(base, key, model, messages, max_steps=MAX_STEPS, quiet=False,
         content, calls, u = chat(base, key, model, messages, TOOLS,
                                  stream=not quiet, think=think)
         if u:
+            last_prompt = u.get("prompt_tokens", 0)
             usage["prompt_tokens"] += u.get("prompt_tokens", 0)
             usage["completion_tokens"] += u.get("completion_tokens", 0)
         if not calls:
@@ -258,6 +270,12 @@ def new_session(model: str, base: str) -> Path:
 
 
 def load_session(path: Path) -> list:
+    """Replay a session file.
+
+    Append-only JSONL, so a file that grew huge stays huge on disk -- but
+    we stop replaying at the LAST compaction marker.  Everything the model
+    summarised away earlier is folded into that one summary, so --resume
+    prompts never creep back to their pre-compaction sizes."""
     msgs = []
     for line in path.read_text(errors="replace").splitlines():
         try:
@@ -266,7 +284,12 @@ def load_session(path: Path) -> list:
             continue
         if "role" in obj:
             msgs.append(obj)
-    return msgs
+    cut = 0
+    for i, m in enumerate(msgs):
+        if (m.get("role") == "user"
+                and (m.get("content") or "").strip() == SUMMARY_MARK):
+            cut = i
+    return msgs[cut:]
 
 
 def doctor(base, key, model):
@@ -510,7 +533,7 @@ def main():
         if not line:
             continue
         if line == "/compact":
-            did = compact(base, key, model, msgs)
+            did = compact(base, key, model, msgs, fh)
             print("compacted older history" if did else "nothing to compact yet")
             continue
         if line == "/img":
@@ -539,10 +562,11 @@ def main():
             break
         try:
             answer, steps, usage, el = run(line)
-            if (usage.get("prompt_tokens", 0) / CONTEXT_WINDOW > 0.80
-                    and len(msgs) > COMPACT_THRESHOLD
-                    and compact(base, key, model, msgs)):
-                print(cd("  [context heavy — compacted older history]"))
+            pt = usage.get("prompt_tokens", 0)
+            if pt >= COMPACT_TOKENS or (pt / CONTEXT_WINDOW > 0.80
+                                        and len(msgs) > COMPACT_THRESHOLD):
+                if compact(base, key, model, msgs, fh, True):
+                    print(cd("  [context heavy — compacted older history]"))
             print(status_line(model, usage, steps, el))
         except KeyboardInterrupt:
             print()
