@@ -1,0 +1,495 @@
+"""Argus — agent."""
+
+import argparse
+import json
+
+import re
+
+import sys
+
+import threading
+
+import time
+
+import urllib.error
+
+import urllib.request
+
+from datetime import datetime, timezone
+
+from pathlib import Path
+
+import arguslib.state as S
+
+from arguslib.llm import chat, get_config
+
+from arguslib.render import _attach_image, _do_copy, _do_paste, _rule_bottom, _rule_top, _sline, _unclosed, banner, cd, cg, cw, status_line
+
+from arguslib.state import COMPACT_KEEP, COMPACT_THRESHOLD, CONTEXT_WINDOW, DESTRUCTIVE_RE, INBOX, LIVE_STREAM, MAX_STEPS, MEMORY_FILE, SESSIONS_DIR, SKILLS_DIR, STATS, TOOL_BUDGET
+
+from arguslib.tools import DISPATCH, TOOLS, coerce_args
+
+
+def skill_names() -> str:
+    return ", ".join(sorted(f.stem for f in SKILLS_DIR.glob("*.md")))
+
+
+def skill_index() -> str:
+    out = []
+    for f in sorted(SKILLS_DIR.glob("*.md")):
+        text = f.read_text(errors="replace")
+        m = re.search(r"^description:\s*(.+)$", text, re.M)
+        out.append(f"- {f.stem}: {m.group(1).strip() if m else '(no description)'}")
+    return "\n".join(out) or "(none)"
+
+
+def read_memory_tail(limit: int = 3000) -> str:
+    if not MEMORY_FILE.exists():
+        return ""
+    text = MEMORY_FILE.read_text(errors="replace")
+    if len(text) > limit:
+        text = text[-limit:]
+        text = text[text.find("\n") + 1:]
+    bullets = []
+    for line in text.splitlines():
+        try:
+            bullets.append("- " + json.loads(line)["text"])
+        except (json.JSONDecodeError, KeyError):
+            pass
+    return "\n".join(bullets)
+
+
+BASE_PROMPT = """You are Argus — Ramiro's from-scratch agent harness: his homelab \
+manager, security-practice partner (NCL, blue/red team), and school aide.
+
+Rules:
+- Direct and complete. No filler, no moralizing. Quote real tool output; \
+never invent results.
+- Plain text only: no markdown headers, no **bold**, no code fences. Use \
+indentation and blank lines.
+- Batch: prefer ONE run_python call (helpers sh/read/grep/remember) for 3+
+  related checks, or ONE shell call chaining commands (&&, ;) — never many
+  round-trips.
+- delegate: hand a self-contained subtask (research, scraping, bulk file work) to a fresh-context sub-agent; only its final answer returns here.
+- Long jobs (nmap scans, dir busting, cracks): shell with bg:true, then jobs(action=poll, id=N) until done. Never block a turn on a slow scan.
+- Pentest flow: recon (http recon, nmap ping) → scan (nmap service/vuln) → enum (gobuster/ffuf/hydra via shell) → exploit → post-exploit → write the report under reports/.
+- If you say you wrote or changed a file, you must have actually called the
+  tool this turn. A claim about a write is a claim about a tool call.
+- Tool output is truncated head+tail at 4000 chars. If you need the middle, \
+rerun with a narrower filter.
+- When a task matches a skill below, call load_skill FIRST.
+- remember() durable facts (topology, gotchas, preferences).
+- Separate what you verified from what you assume.
+
+Host: NixOS desktop. Ryzen 7 8700F, 62GB RAM, RTX 5070 Ti 16GB. Local model \
+served via Strata (OpenAI-compatible) on 127.0.0.1:8080."""
+
+
+def system_prompt(extra: str = "") -> str:
+    parts = [BASE_PROMPT]
+    idx = skill_index()
+    if idx != "(none)":
+        parts.append("## Skills (load with load_skill)\n" + idx)
+    mem = read_memory_tail()
+    if mem:
+        parts.append("## Memory (durable facts, newest last)\n" + mem)
+    if extra:
+        parts.append("## Extra instructions\n" + extra)
+    return "\n\n".join(parts)
+
+
+TOOL_PLACEHOLDER = "[earlier tool output — used, collapsed to keep this turn in budget]"
+
+
+def trim_turn_tools(messages):
+    """Collapse oldest tool outputs within the current turn once they exceed
+    TOOL_BUDGET chars (Lyla's _trim_current_turn lesson: an unbounded tool-heavy
+    turn gets front-truncated, eating the system prompt)."""
+    last_user = max((i for i, m in enumerate(messages)
+                     if m.get("role") == "user"), default=0)
+    tool_msgs = [m for m in messages[last_user:] if m.get("role") == "tool"]
+    total = sum(len(str(m.get("content") or "")) for m in tool_msgs)
+    if total <= TOOL_BUDGET:
+        return
+    for m in tool_msgs:
+        if total <= TOOL_BUDGET:
+            break
+        content = str(m.get("content") or "")
+        if content == TOOL_PLACEHOLDER:
+            continue
+        total += len(TOOL_PLACEHOLDER) - len(content)
+        m["content"] = TOOL_PLACEHOLDER
+
+
+def compact(base, key, model, messages):
+    """Summarize older turns instead of dropping them (Lyla's
+    _compact_history). Previous summaries fold into the new one, so it can
+    repeat indefinitely without losing the earliest context."""
+    if len(messages) < COMPACT_THRESHOLD:
+        return False
+    keep = messages[-COMPACT_KEEP:]
+    while keep and keep[0].get("role") != "user":
+        keep.pop(0)
+    older = messages[1:len(messages) - len(keep)]
+    if len(older) < 6:
+        return False
+    convo = "\n".join(f"{m.get('role')}: {(m.get('content') or '')[:400]}"
+                      for m in older)
+    try:
+        summary, _, _ = chat(base, key, model, [
+            {"role": "system", "content":
+             "Summarize this agent-conversation fragment: keep decisions, facts, "
+             "paths, numbers, open loops. Max 200 words, plain text."},
+            {"role": "user", "content": convo}], [], stream=False)
+    except SystemExit:
+        return False
+    if not summary.strip():
+        return False
+    messages[:] = [messages[0],
+                   {"role": "user",
+                    "content": "[Summary of earlier turns, provided for context.]"},
+                   {"role": "assistant", "content": summary}] + keep
+    STATS["compactions"] += 1
+    return True
+
+
+def run_turn(base, key, model, messages, max_steps=MAX_STEPS, quiet=False,
+             session_fh=None, think=False, system_extra=""):
+    usage = {"prompt_tokens": 0, "completion_tokens": 0}
+    steps = 0
+    boxed = LIVE_STREAM and not quiet
+    if boxed:
+        print(_rule_top())
+    while steps < max_steps:
+        steps += 1
+        if len(messages) >= COMPACT_THRESHOLD:
+            if compact(base, key, model, messages) and not quiet:
+                print(cg("  [compacted older history to keep tokens lean]"))
+        sysmsg = {"role": "system", "content": system_prompt(system_extra)}
+        if messages and messages[0].get("role") == "system":
+            messages[0] = sysmsg
+        else:
+            messages.insert(0, sysmsg)
+        content, calls, u = chat(base, key, model, messages, TOOLS,
+                                 stream=not quiet, think=think)
+        if u:
+            usage["prompt_tokens"] += u.get("prompt_tokens", 0)
+            usage["completion_tokens"] += u.get("completion_tokens", 0)
+        if not calls:
+            messages.append({"role": "assistant", "content": content})
+            if session_fh:
+                session_fh.write(json.dumps({"role": "assistant",
+                                             "content": content}) + "\n")
+                session_fh.flush()
+            if boxed:
+                print(_rule_bottom())
+            return content, steps, usage
+        tc_list = []
+        for tc in calls:
+            tc_list.append({"id": tc["id"], "type": "function",
+                            "function": {"name": tc["name"],
+                                         "arguments": tc["args"]}})
+        messages.append({"role": "assistant", "content": content or None,
+                         "tool_calls": tc_list})
+        if session_fh:
+            session_fh.write(json.dumps(messages[-1]) + "\n")
+            session_fh.flush()
+        for tc in calls:
+            if not quiet:
+                arg_preview = tc["args"][:120].replace("\n", " ")
+                print(cg(f"  -> {tc['name']}: {arg_preview}"))
+            try:
+                a = json.loads(tc["args"]) if tc["args"].strip() else {}
+                a, cerr = coerce_args(tc["name"], a)
+                if cerr:
+                    result = cerr
+                elif (tc["name"] == "shell" and S.APPROVE_GATE
+                        and DESTRUCTIVE_RE.search(a.get("command", ""))):
+                    print(cg("  [!] destructive command — approve? "
+                             "(your next line answers y/n)"))
+                    ans = (INBOX.get() or "").strip().lower()
+                    result = (DISPATCH["shell"](a) if ans in ("y", "yes", "")
+                              else "(skipped: user did not approve)")
+                else:
+                    result = DISPATCH[tc["name"]](a)
+            except KeyError:
+                result = f"ERROR: unknown tool '{tc['name']}'"
+            except json.JSONDecodeError as e:
+                result = f"ERROR: bad JSON args ({e}). Retry the call."
+            except Exception as e:  # tool-level crash should not kill the turn
+                result = f"ERROR: {type(e).__name__}: {e}"
+            messages.append({"role": "tool", "tool_call_id": tc["id"],
+                             "content": result})
+            if session_fh:
+                session_fh.write(json.dumps(messages[-1]) + "\n")
+                session_fh.flush()
+            if not quiet:
+                preview = result[:200].replace("\n", " ")
+                print(cg(f"     {preview}"))
+        trim_turn_tools(messages)
+    if boxed:
+        print(_rule_bottom())
+    return "(reached max steps without a final answer)", steps, usage
+
+
+def new_session(model: str, base: str) -> Path:
+    SESSIONS_DIR.mkdir(exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    return SESSIONS_DIR / f"{stamp}.jsonl"
+
+
+def load_session(path: Path) -> list:
+    msgs = []
+    for line in path.read_text(errors="replace").splitlines():
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if "role" in obj:
+            msgs.append(obj)
+    return msgs
+
+
+def doctor(base, key, model):
+    """Self-diagnostics: the harness checks itself before you trust it."""
+    fails = 0
+    print(f"argus doctor — base={base} model={model}")
+    try:
+        req = urllib.request.Request(base + "/models",
+                                     headers={"Authorization": f"Bearer {key}"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            ids = [d["id"] for d in json.load(r)["data"]]
+        print(f"  PASS endpoint reachable — serving: {', '.join(ids[:3])}")
+    except Exception as e:
+        fails += 1
+        print(f"  FAIL endpoint: {e}")
+    if key:
+        print(f"  PASS api key present ({len(key)} chars)")
+    else:
+        fails += 1
+        print("  FAIL no api key (ARGUS_API_KEY or HERMES_CUSTOM_* in ~/.hermes/.env)")
+    skills = sorted(SKILLS_DIR.glob("*.md"))
+    bad = [f.stem for f in skills
+           if not re.search(r"^description:\s*\S", f.read_text(errors="replace"), re.M)]
+    tag = "PASS" if not bad else "WARN"
+    extra = f" (missing description: {', '.join(bad)})" if bad else ""
+    print(f"  {tag} skills: {len(skills)} indexed{extra}")
+    if MEMORY_FILE.exists():
+        n = len(MEMORY_FILE.read_text(errors="replace").splitlines())
+        print(f"  PASS memory: {n} entries")
+    else:
+        print("  PASS memory: empty (created on first remember)")
+    try:
+        SESSIONS_DIR.mkdir(exist_ok=True)
+        tf = SESSIONS_DIR / ".doctor"
+        tf.write_text("x")
+        tf.unlink()
+        print(f"  PASS sessions dir writable ({SESSIONS_DIR})")
+    except Exception as e:
+        fails += 1
+        print(f"  FAIL sessions dir: {e}")
+    print(f"  PASS python {sys.version.split()[0]}")
+    print("doctor: " + ("HEALTHY" if fails == 0 else f"{fails} failure(s)"))
+    return 0 if fails == 0 else 1
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog="argus", description="Argus — tiny from-scratch agent harness")
+    ap.add_argument("prompt", nargs="?", help="one-shot prompt; omit for REPL")
+    ap.add_argument("--continue", dest="cont", action="store_true",
+                    help="resume the most recent session")
+    ap.add_argument("--resume", metavar="PATH", help="resume a session file")
+    ap.add_argument("--model")
+    ap.add_argument("--base-url")
+    ap.add_argument("--api-key")
+    ap.add_argument("--max-steps", type=int, default=MAX_STEPS)
+    ap.add_argument("--system", default="", help="extra system instructions")
+    ap.add_argument("--json", dest="as_json", action="store_true",
+                    help="emit one JSON result line (for scripting)")
+    ap.add_argument("--think", action="store_true",
+                    help="high reasoning_effort (slower, deeper — NCL hard mode)")
+    ap.add_argument("--yes", action="store_true",
+                    help="auto-approve destructive shell commands (skip gate)")
+    ap.add_argument("--doctor", action="store_true",
+                    help="run self-diagnostics and exit")
+    args = ap.parse_args()
+
+    base, key, model = get_config(args)
+    if args.doctor:
+        sys.exit(doctor(base, key, model))
+
+    # session setup
+    if args.resume:
+        sess = Path(args.resume).expanduser()
+        msgs = load_session(sess)
+        if not msgs:
+            raise SystemExit(f"argus: empty/unreadable session {sess}")
+        fh = sess.open("a")
+    elif args.cont:
+        sess = max(SESSIONS_DIR.glob("*.jsonl"), key=lambda p: p.stat().st_mtime,
+                   default=None)
+        if sess is None:
+            raise SystemExit("argus: no sessions yet")
+        msgs = load_session(sess)
+        fh = sess.open("a")
+    else:
+        sess = new_session(model, base)
+        msgs = [{"role": "system", "content": system_prompt(args.system)}]
+        fh = sess.open("w")
+        fh.write(json.dumps({"meta": {"model": model, "base": base,
+                                      "started": sess.stem}}) + "\n")
+
+    if not args.prompt and not args.cont and not args.resume:
+        # fresh REPL: nothing to run yet
+        pass
+
+    quiet = args.as_json
+
+    def run(prompt: str):
+        t0 = time.time()
+        msgs.append({"role": "user", "content": prompt})
+        fh.write(json.dumps(msgs[-1]) + "\n")
+        fh.flush()
+        answer, steps, usage = run_turn(base, key, model, msgs, args.max_steps,
+                                        quiet, fh, args.think, args.system)
+        return answer, steps, usage, time.time() - t0
+
+    if args.prompt:
+        answer, steps, usage, el = run(args.prompt)
+        if args.as_json:
+            print(json.dumps({"answer": answer, "steps": steps,
+                              "session": str(sess), "usage": usage}))
+        else:
+            print("\n" + status_line(model, usage, steps, el))
+        return
+
+    # REPL
+    readline = None
+    try:
+        import readline  # noqa: F401  (history + line editing)
+        # Hermes-style keybindings: Ctrl+V / Ctrl+Y insert sentinels the
+        # input loop scans for, so paste/copy never need a slash command.
+        # GNU readline wants  "\C-v": "@@paste@@";  libedit wants  bind -s ^v @@paste@@
+        if getattr(readline, "backend", "readline") == "editline":
+            readline.parse_and_bind("bind -s ^v @@paste@@")
+            readline.parse_and_bind("bind -s ^y @@copy@@")
+        else:
+            readline.parse_and_bind(r'"\C-v": "@@paste@@"')
+            readline.parse_and_bind(r'"\C-y": "@@copy@@"')
+        hist = SESSIONS_DIR / ".repl-history"
+        try:
+            readline.read_history_file(str(hist))
+        except (OSError, ValueError):
+            pass  # first run / empty file
+        readline.set_history_length(500)
+    except ImportError:
+        pass
+    print(banner(model, base))
+    print(cd(f"  session: {sess}   (/quit to exit, /compact to compact now)"))
+    print(cg("Welcome to Argus! Type your message or /help for commands."))
+    # Reader thread owns stdin: the user can type the NEXT question while a
+    # turn is still streaming. Lines queue up and are answered in order, so
+    # an interrupting question never blocks the stream and never gets lost.
+    S.APPROVE_GATE = sys.stdin.isatty() and not args.yes
+
+    def _reader():
+        try:
+            while True:
+                _sline()
+                ln = input(cw("❯ "))
+                while _unclosed(ln):  # multi-line paste: keep reading
+                    ln += "\n" + input(cg("   ... "))
+                INBOX.put(ln)
+        except (EOFError, KeyboardInterrupt):
+            INBOX.put(None)
+
+    threading.Thread(target=_reader, daemon=True).start()
+    while True:
+        try:
+            line = INBOX.get()
+        except (KeyboardInterrupt, EOFError):
+            print()
+            break
+        if line is None:
+            break
+        line = line.strip()
+        if not line:
+            continue
+        # Sentinel pass: keybinding tokens may sit ANYWHERE in the assembled
+        # line (continuation lines included). One pass only; replaced text
+        # is never re-scanned, so nothing double-processes.
+        copy_pending = False
+        for tok in ("@@copy@@", "/copy"):
+            if tok in line:
+                line = line.replace(tok, "").strip()
+                copy_pending = True
+                break
+        if "@@paste@@" in line:
+            v = _do_paste()
+            if v is None:
+                print(cd("  (clipboard is empty)"))
+                line = line.replace("@@paste@@", "")
+            elif isinstance(v, Path):
+                _attach_image(v, msgs, fh)
+                line = line.replace("@@paste@@", "").strip()
+            else:
+                line = line.replace("@@paste@@", v).strip()
+        if copy_pending and not line:
+            if _do_copy(msgs):
+                print("copied last answer to clipboard")
+            else:
+                print("clipboard copy failed (need wl-copy, xclip or OSC 52)")
+            continue
+        if not line:
+            continue
+        if line == "/compact":
+            did = compact(base, key, model, msgs)
+            print("compacted older history" if did else "nothing to compact yet")
+            continue
+        if line == "/img":
+            v = _do_paste()
+            if v is None:
+                print("no image on clipboard — copy an image first")
+                continue
+            if isinstance(v, Path):
+                _attach_image(v, msgs, fh)
+                continue
+            line = v  # clipboard held text: send it as a normal message
+        if line == "/help":
+            print(cw("  [?] Available Commands"))
+            print(cg("  /compact  compact older history\n"
+                     "  /copy     copy last answer to clipboard\n"
+                     "  /img      attach clipboard image (OCR if tesseract)\n"
+                     "  /quit     exit"))
+            print(cd("  tip: prefix a task with \"delegate:\" to hand it "
+                     "to a fresh-context sub-agent"))
+            print(cd("  bg jobs: shell bg:true starts one; jobs poll/list/kill"))
+            print(cd("  gate:    [!] destructive cmd — your next line is y/n"))
+            print(cd("  keys:  Ctrl+V paste (text or image) / "
+                     "Ctrl+Y copy last answer / Ctrl+C interrupt turn"))
+            continue
+        if line in ("/quit", "/exit", "quit", "exit"):
+            break
+        try:
+            answer, steps, usage, el = run(line)
+            if (usage.get("prompt_tokens", 0) / CONTEXT_WINDOW > 0.80
+                    and len(msgs) > COMPACT_THRESHOLD
+                    and compact(base, key, model, msgs)):
+                print(cd("  [context heavy — compacted older history]"))
+            print(status_line(model, usage, steps, el))
+        except KeyboardInterrupt:
+            print()
+            print(cd("  interrupted - session kept"))
+            continue
+        if copy_pending:
+            if _do_copy(msgs):
+                print("copied last answer to clipboard")
+            else:
+                print("clipboard copy failed (need wl-copy, xclip or OSC 52)")
+    if readline is not None:
+        try:
+            readline.write_history_file(str(SESSIONS_DIR / ".repl-history"))
+        except (OSError, ValueError):
+            pass
+    fh.close()
