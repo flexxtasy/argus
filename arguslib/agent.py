@@ -25,6 +25,7 @@ from arguslib.llm import chat, get_config
 
 from arguslib.render import _attach_image, _do_copy, _do_paste, _rule_bottom, _rule_top, _sline, _unclosed, banner, cd, cg, cw, status_line
 
+import arguslib.state as S
 from arguslib.state import CHARS_PER_TOKEN, COMPACT_KEEP, COMPACT_THRESHOLD, COMPACT_TOKENS, CONTEXT_WINDOW, DESTRUCTIVE_RE, INBOX, LIVE_STREAM, MAX_STEPS, MEMORY_FILE, SESSIONS_DIR, SKILLS_DIR, STATS, SUMMARY_MARK, TOOL_BUDGET, policy_for
 
 from arguslib.tools import DISPATCH, TOOLS, coerce_args
@@ -41,6 +42,50 @@ def skill_index() -> str:
         m = re.search(r"^description:\s*(.+)$", text, re.M)
         out.append(f"- {f.stem}: {m.group(1).strip() if m else '(no description)'}")
     return "\n".join(out) or "(none)"
+
+
+def telemetry_totals(path) -> tuple:
+    """All-time (turns, prompt_tokens, completion_tokens) over a telemetry
+    file. Malformed lines are skipped but NOT counted as turns."""
+    turns = pt = ct = 0
+    if path.exists():
+        for tl in path.read_text(errors="replace").splitlines():
+            try:
+                r = json.loads(tl)
+            except json.JSONDecodeError:
+                continue
+            turns += 1
+            pt += r.get("prompt_tokens", 0)
+            ct += r.get("completion_tokens", 0)
+    return turns, pt, ct
+
+
+def append_telemetry(session, model, steps, usage, el) -> None:
+    """Append one JSON line (ts/session/model/steps/*tokens/elapsed/
+    compactions) to S.TELEMETRY_FILE, creating parent dirs as needed."""
+    rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+           "session": str(session), "model": model, "steps": steps,
+           "prompt_tokens": usage.get("prompt_tokens", 0),
+           "completion_tokens": usage.get("completion_tokens", 0),
+           "elapsed": round(el, 2),
+           "compactions": S.STATS["compactions"]}
+    S.TELEMETRY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with S.TELEMETRY_FILE.open("a") as tf:
+        tf.write(json.dumps(rec) + "\n")
+
+
+def memory_tail(n: int = 10) -> list:
+    """Last n memory entries as display text: the json text field when
+    parseable, else the stripped raw line. [] when memory is empty."""
+    lines = (S.MEMORY_FILE.read_text(errors="replace").splitlines()
+             if S.MEMORY_FILE.exists() else [])
+    out = []
+    for l in lines[-n:]:
+        try:
+            out.append(json.loads(l)["text"])
+        except (json.JSONDecodeError, KeyError):
+            out.append(l.strip())
+    return out
 
 
 def read_memory_tail(limit: int = 3000) -> str:
@@ -348,6 +393,7 @@ def resolve_settings(args, cfg):
     args.api_key = args.api_key or cfg.get("api_key") or cfg.get("api-key")
     if args.max_steps is None:
         args.max_steps = int(cfg.get("max_steps", MAX_STEPS))
+    S.VISION = bool(cfg.get("vision", False))
     return args
 
 
@@ -429,6 +475,8 @@ def main():
 
     quiet = args.as_json
 
+    session_totals = {"steps": 0, "prompt": 0, "completion": 0}
+
     def run(prompt: str):
         t0 = time.time()
         msgs.append({"role": "user", "content": prompt})
@@ -437,7 +485,12 @@ def main():
         answer, steps, usage = run_turn(base, key, model, msgs, args.max_steps,
                                         quiet, fh, args.think, args.system,
                                         overrides)
-        return answer, steps, usage, time.time() - t0
+        el = time.time() - t0
+        session_totals["steps"] += steps
+        session_totals["prompt"] += usage.get("prompt_tokens", 0)
+        session_totals["completion"] += usage.get("completion_tokens", 0)
+        append_telemetry(sess.stem, model, steps, usage, el)
+        return answer, steps, usage, el
 
     if args.prompt:
         answer, steps, usage, el = run(args.prompt)
@@ -545,12 +598,35 @@ def main():
                 _attach_image(v, msgs, fh)
                 continue
             line = v  # clipboard held text: send it as a normal message
+        if line == "/tokens":
+            print(cd("this session"))
+            print(cg(f"  steps: {session_totals['steps']}, "
+                     f"prompt tokens: {session_totals['prompt']}, "
+                     f"completion tokens: {session_totals['completion']}"))
+            turns, pt_all, ct_all = telemetry_totals(S.TELEMETRY_FILE)
+            print(cd("all time (telemetry.jsonl)"))
+            print(cg(f"  turns: {turns}, prompt tokens: {pt_all}, "
+                     f"completion tokens: {ct_all}"))
+            continue
+        if line == "/skills":
+            print(skill_index())
+            continue
+        if line == "/mem":
+            tail = memory_tail()
+            for t in tail:
+                print("  - " + t)
+            if not tail:
+                print("(memory is empty)")
+            continue
         if line == "/help":
             print(cw("  [?] Available Commands"))
             print(cg("  /compact  compact older history\n"
                      "  /copy     copy last answer to clipboard\n"
-                     "  /img      attach clipboard image (OCR if tesseract)\n"
-                     "  /quit     exit"))
+                     "  /img      attach clipboard image (vision b64 or OCR)\n"
+                     "  /mem      show the 10 newest memory entries\n"
+                     "  /quit     exit\n"
+                     "  /skills   list available skills\n"
+                     "  /tokens   token/step usage: this session + all time"))
             print(cd("  tip: prefix a task with \"delegate:\" to hand it "
                      "to a fresh-context sub-agent"))
             print(cd("  bg jobs: shell bg:true starts one; jobs poll/list/kill"))

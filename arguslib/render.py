@@ -16,6 +16,7 @@ import sys
 
 from datetime import datetime, timezone
 
+import arguslib.state as S
 from arguslib.state import CONTEXT_WINDOW, MEMORY_FILE, SESSIONS_DIR, SKILLS_DIR, STATS, SUPPORTS_COLOR
 
 
@@ -265,17 +266,31 @@ def _do_paste():
     return None
 
 
+_MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+         ".gif": "image/gif", ".webp": "image/webp"}
+VISION_MAX_BYTES = 3 * 1024 * 1024  # only inline images <=3MB as base64
+
+
 def _attach_image(f, msgs, fh):
-    """Append the '[pasted image saved to ...]' user note (OCR text added
-    when tesseract is around) and announce it. Shared by /img and the
-    Ctrl+V paste sentinel."""
+    """Append the '[pasted image saved to ...]' user note and announce it.
+    Vision on (S.VISION) + file <=3MB: inline the image as a base64 data-url
+    part (no OCR). Otherwise fall back to the OCR path (tesseract when
+    available). Shared by /img and the Ctrl+V paste sentinel."""
     note = f"[pasted image saved to {f}]"
-    if shutil.which("tesseract"):
-        p = subprocess.run(["tesseract", str(f), "-"],
-                           capture_output=True, text=True)
-        if p.stdout.strip():
-            note += "\nOCR:\n" + p.stdout.strip()[:1500]
-    msgs.append({"role": "user", "content": note})
+    if S.VISION and f.exists() and f.stat().st_size <= VISION_MAX_BYTES:
+        b64 = base64.b64encode(f.read_bytes()).decode()
+        mime = _MIME.get(f.suffix.lower(), "image/png")
+        msgs.append({"role": "user", "content": [
+            {"type": "text", "text": note},
+            {"type": "image_url",
+             "image_url": {"url": f"data:{mime};base64,{b64}"}}]})
+    else:
+        if shutil.which("tesseract"):
+            p = subprocess.run(["tesseract", str(f), "-"],
+                               capture_output=True, text=True)
+            if p.stdout.strip():
+                note += "\nOCR:\n" + p.stdout.strip()[:1500]
+        msgs.append({"role": "user", "content": note})
     fh.write(json.dumps(msgs[-1]) + "\n")
     fh.flush()
     print(cg(f"  image attached: {f}"))

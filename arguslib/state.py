@@ -27,6 +27,9 @@ SESSIONS_DIR = ROOT / "sessions"
 MEMORY_FILE = ROOT / "memory.jsonl"
 
 
+TELEMETRY_FILE = ROOT / "telemetry.jsonl"
+
+
 TRUNC_HEAD = 1200
 
 
@@ -102,6 +105,8 @@ ANSWER_BUF: list[str] = []   # final-answer stream chunks (rendered in box)
 
 
 LIVE_STREAM = True           # stream tokens live (REPL and one-shot)
+VISION = False                # send images inline as base64 (config: vision: true)
+
 
 
 SUPPORTS_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
