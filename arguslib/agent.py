@@ -25,7 +25,7 @@ from arguslib.llm import chat, get_config
 
 from arguslib.render import _attach_image, _do_copy, _do_paste, _rule_bottom, _rule_top, _sline, _unclosed, banner, cd, cg, cw, status_line
 
-from arguslib.state import COMPACT_KEEP, COMPACT_THRESHOLD, CONTEXT_WINDOW, DESTRUCTIVE_RE, INBOX, LIVE_STREAM, MAX_STEPS, MEMORY_FILE, SESSIONS_DIR, SKILLS_DIR, STATS, TOOL_BUDGET
+from arguslib.state import COMPACT_KEEP, COMPACT_THRESHOLD, CONTEXT_WINDOW, DESTRUCTIVE_RE, INBOX, LIVE_STREAM, MAX_STEPS, MEMORY_FILE, SESSIONS_DIR, SKILLS_DIR, STATS, TOOL_BUDGET, policy_for
 
 from arguslib.tools import DISPATCH, TOOLS, coerce_args
 
@@ -153,8 +153,33 @@ def compact(base, key, model, messages):
     return True
 
 
+def exec_tool(name, a, overrides=None, ask_fn=None, gate=False):
+    """Policy gate + dispatch. Returns (result, ran):
+    - deny          -> error string, tool NOT executed
+    - ask + gate on -> y/n prompt; approved -> run, else skipped
+    - ask, gate off (piped stdin or --yes) -> run (falls back to allow)
+    - allow         -> run. ask_fn (optional) overrides where the y/n comes
+    from; by default INBOX in REPL mode, raw stdin otherwise."""
+    pol = policy_for(name, overrides)
+    if pol == "deny":
+        return f"tool {name} denied by policy", False
+    if pol == "ask" and gate:
+        preview = json.dumps(a, ensure_ascii=False)[:140].replace("\n", " ")
+        note = ""
+        if name == "shell" and DESTRUCTIVE_RE.search(str(a.get("command", ""))):
+            note = "  [!] destructive command"
+        print(cg(f"  [?] {name} {preview} — run?{note} (y/n)"))
+        get = (ask_fn or (INBOX.get if S.READER_OWNED else
+                          lambda: sys.stdin.readline() or "y"))
+        ans = (get() or "").strip().lower()
+        if ans not in ("y", "yes", ""):
+            return "(skipped: user did not approve)", False
+    return DISPATCH[name](a), True
+
+
 def run_turn(base, key, model, messages, max_steps=MAX_STEPS, quiet=False,
-             session_fh=None, think=False, system_extra=""):
+             session_fh=None, think=False, system_extra="", overrides=None,
+             ask_fn=None):
     usage = {"prompt_tokens": 0, "completion_tokens": 0}
     steps = 0
     boxed = LIVE_STREAM and not quiet
@@ -203,15 +228,9 @@ def run_turn(base, key, model, messages, max_steps=MAX_STEPS, quiet=False,
                 a, cerr = coerce_args(tc["name"], a)
                 if cerr:
                     result = cerr
-                elif (tc["name"] == "shell" and S.APPROVE_GATE
-                        and DESTRUCTIVE_RE.search(a.get("command", ""))):
-                    print(cg("  [!] destructive command — approve? "
-                             "(your next line answers y/n)"))
-                    ans = (INBOX.get() or "").strip().lower()
-                    result = (DISPATCH["shell"](a) if ans in ("y", "yes", "")
-                              else "(skipped: user did not approve)")
                 else:
-                    result = DISPATCH[tc["name"]](a)
+                    result, _ran = exec_tool(tc["name"], a, overrides,
+                                             ask_fn, S.APPROVE_GATE)
             except KeyError:
                 result = f"ERROR: unknown tool '{tc['name']}'"
             except json.JSONDecodeError as e:
@@ -293,6 +312,38 @@ def doctor(base, key, model):
     return 0 if fails == 0 else 1
 
 
+FLAG_NAMES = ("--allow", "--api-key", "--base-url", "--continue", "--deny",
+              "--doctor", "--json", "--max-steps", "--model", "--resume",
+              "--system", "--think", "--yes")
+
+
+def resolve_settings(args, cfg):
+    """Layer config: CLI flags > config file (get_config_file) > env/built-ins
+    (get_config applies env + defaults on top of whatever args already holds)."""
+    args.model = args.model or cfg.get("model")
+    args.base_url = args.base_url or cfg.get("base_url")
+    args.api_key = args.api_key or cfg.get("api_key") or cfg.get("api-key")
+    if args.max_steps is None:
+        args.max_steps = int(cfg.get("max_steps", MAX_STEPS))
+    return args
+
+
+def repl_complete(line, state):
+    """Readline completer: split the buffer on whitespace and complete the
+    last token from tool names, flag names, or --resume session paths.
+    Pure string-in/string-out so it is testable without readline."""
+    toks = line.split()
+    frag = toks[-1] if toks else ""
+    if len(toks) >= 2 and toks[-2] == "--resume":
+        cands = [p.name for p in SESSIONS_DIR.glob("*.jsonl")]
+    elif toks and frag.startswith("-"):
+        cands = FLAG_NAMES
+    else:
+        cands = sorted(DISPATCH)
+    cands = sorted(c for c in cands if c.startswith(frag))
+    return cands[state] if 0 <= state < len(cands) else None
+
+
 def main():
     ap = argparse.ArgumentParser(
         prog="argus", description="Argus — tiny from-scratch agent harness")
@@ -303,17 +354,26 @@ def main():
     ap.add_argument("--model")
     ap.add_argument("--base-url")
     ap.add_argument("--api-key")
-    ap.add_argument("--max-steps", type=int, default=MAX_STEPS)
+    ap.add_argument("--max-steps", type=int, default=None,
+                    help="max tool steps per turn (config key: max_steps)")
     ap.add_argument("--system", default="", help="extra system instructions")
     ap.add_argument("--json", dest="as_json", action="store_true",
                     help="emit one JSON result line (for scripting)")
     ap.add_argument("--think", action="store_true",
                     help="high reasoning_effort (slower, deeper — NCL hard mode)")
     ap.add_argument("--yes", action="store_true",
-                    help="auto-approve destructive shell commands (skip gate)")
+                    help="auto-approve ask-policy prompts (skip gate)")
     ap.add_argument("--doctor", action="store_true",
                     help="run self-diagnostics and exit")
+    ap.add_argument("--allow", action="append", default=[], metavar="TOOL",
+                    help="force policy for TOOL to 'allow' (repeatable)")
+    ap.add_argument("--deny", action="append", default=[], metavar="TOOL",
+                    help="force policy for TOOL to 'deny' (repeatable)")
     args = ap.parse_args()
+
+    resolve_settings(args, S.get_config_file())
+    overrides = {t: "allow" for t in args.allow}
+    overrides.update({t: "deny" for t in args.deny})
 
     base, key, model = get_config(args)
     if args.doctor:
@@ -352,7 +412,8 @@ def main():
         fh.write(json.dumps(msgs[-1]) + "\n")
         fh.flush()
         answer, steps, usage = run_turn(base, key, model, msgs, args.max_steps,
-                                        quiet, fh, args.think, args.system)
+                                        quiet, fh, args.think, args.system,
+                                        overrides)
         return answer, steps, usage, time.time() - t0
 
     if args.prompt:
@@ -383,6 +444,10 @@ def main():
         except (OSError, ValueError):
             pass  # first run / empty file
         readline.set_history_length(500)
+        readline.parse_and_bind("tab: complete")
+        readline.set_completer(lambda text, state:
+                               repl_complete(readline.get_line_buffer(),
+                                            state))
     except ImportError:
         pass
     print(banner(model, base))
@@ -392,6 +457,7 @@ def main():
     # turn is still streaming. Lines queue up and are answered in order, so
     # an interrupting question never blocks the stream and never gets lost.
     S.APPROVE_GATE = sys.stdin.isatty() and not args.yes
+    S.READER_OWNED = True
 
     def _reader():
         try:

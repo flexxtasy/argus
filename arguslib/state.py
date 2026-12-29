@@ -1,5 +1,7 @@
 """Argus — state."""
 
+import json
+
 import os
 
 import queue
@@ -66,6 +68,8 @@ APPROVE_GATE = False      # REPL gate: destructive shell cmds need a y/n line
 
 INBOX: "queue.Queue" = queue.Queue()   # reader thread -> main loop -> gate
 
+READER_OWNED = False             # True once the REPL reader thread owns stdin
+
 
 JOBS: dict = {}           # bg job id -> {proc, cmd, file, t0}
 
@@ -92,3 +96,36 @@ LIVE_STREAM = True           # stream tokens live (REPL and one-shot)
 
 
 SUPPORTS_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+CONFIG_FILE = Path.home() / ".config" / "argus" / "config.json"
+
+
+def get_config_file(path=None):
+    """Load the config file (default ~/.config/argus/config.json — JSON object
+    with optional keys: model, base_url, api_key, max_steps).
+    Missing file, bad JSON, or non-object -> {} so callers just use defaults."""
+    p = Path(path) if path is not None else CONFIG_FILE
+    try:
+        cfg = json.loads(p.read_text(errors="replace"))
+        return cfg if isinstance(cfg, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+POLICIES = {
+    "shell": "ask", "run_python": "ask", "delegate": "ask", "write_file": "ask",
+    "read_file": "allow", "search": "allow", "search_history": "allow",
+    "load_skill": "allow", "remember": "allow", "jobs": "allow",
+    "nmap": "allow", "http": "allow",
+}
+
+
+def policy_for(tool_name, overrides=None):
+    """Effective policy for a tool: CLI overrides layer on top of POLICIES;
+    unknown tools default to 'allow'."""
+    if overrides:
+        v = overrides.get(tool_name)
+        if v in ("allow", "ask", "deny"):
+            return v
+    return POLICIES.get(tool_name, "allow")

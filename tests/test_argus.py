@@ -1,4 +1,6 @@
 """Smoke tests for arguslib — stdlib unittest only, no network."""
+import argparse
+import json
 import os
 import sys
 import tempfile
@@ -8,7 +10,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from arguslib.tools import trunc, coerce_args, DISPATCH, TOOLS, t_read
-from arguslib.state import DESTRUCTIVE_RE
+from arguslib.state import DESTRUCTIVE_RE, policy_for, get_config_file
+from arguslib.agent import exec_tool, repl_complete, resolve_settings
 from arguslib.render import _unclosed, status_line
 
 
@@ -96,5 +99,154 @@ class TestDispatch(unittest.TestCase):
             os.unlink(p)
 
 
+# ---- streaming tests (added for SSE streaming support) ----
+import io
+import json as _json
+
+from arguslib import llm as L
+from arguslib import state as S
+
+
+def _sse_bytes(chunks):
+    lines = [("data: " + _json.dumps(c) + "\n\n").encode() for c in chunks]
+    lines.append(b"data: [DONE]\n\n")
+    return io.BytesIO(b"".join(lines))
+
+
+class TestSSEParser(unittest.TestCase):
+    def test_assembles_content_and_tool_calls(self):
+        chunks = [
+            {"choices": [{"delta": {"content": "Hello "}}]},
+            {"choices": [{"delta": {"content": "world"}}]},
+            {"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "id": "call_1",
+                 "function": {"name": "shell", "arguments": '{"com'}}]}}]},
+            {"choices": [{"delta": {"tool_calls": [
+                {"index": 0,
+                 "function": {"arguments": 'mand": "echo hi"}'}}]}}]},
+            {"choices": [{"delta": {}}],
+             "usage": {"prompt_tokens": 5, "completion_tokens": 9}},
+        ]
+        old = S.LIVE_STREAM
+        S.LIVE_STREAM = False
+        try:
+            content, calls, usage = L._parse_stream(_sse_bytes(chunks))
+        finally:
+            S.LIVE_STREAM = old
+        self.assertEqual(content, "Hello world")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["id"], "call_1")
+        self.assertEqual(calls[0]["name"], "shell")
+        self.assertEqual(_json.loads(calls[0]["args"]),
+                         {"command": "echo hi"})
+        self.assertEqual(usage["prompt_tokens"], 5)
+
+
+class TestStreamParity(unittest.TestCase):
+    """Streaming and non-streaming parsing of the same reply agree."""
+    def test_identical_final_messages(self):
+        sse = [
+            {"choices": [{"delta": {"content": "two "}}]},
+            {"choices": [{"delta": {"content": "plus two = four"}}]},
+            {"choices": [{"delta": {}}],
+             "usage": {"prompt_tokens": 7, "completion_tokens": 11}},
+        ]
+        one = {"choices": [{"message": {"content": "two plus two = four",
+                                        "tool_calls": None}}],
+               "usage": {"prompt_tokens": 7, "completion_tokens": 11}}
+        old = S.LIVE_STREAM
+        S.LIVE_STREAM = False
+        try:
+            sc, scalls, susage = L._parse_stream(_sse_bytes(sse))
+            oc, ocalls, ousage = L._parse_one(io.BytesIO(
+                _json.dumps(one).encode()))
+        finally:
+            S.LIVE_STREAM = old
+        self.assertEqual(sc, oc)
+        self.assertEqual(scalls, ocalls)
+        self.assertEqual(susage, ousage)
+
+
 if __name__ == "__main__":
     unittest.main()
+
+class TestPolicy(unittest.TestCase):
+    def test_defaults(self):
+        self.assertEqual(policy_for("shell"), "ask")
+        self.assertEqual(policy_for("read_file"), "allow")
+        self.assertEqual(policy_for("run_python"), "ask")
+        self.assertEqual(policy_for("unknown_tool"), "allow")
+
+    def test_override_layering(self):
+        self.assertEqual(policy_for("shell", {"shell": "deny"}), "deny")
+        self.assertEqual(policy_for("shell", {"shell": "allow"}), "allow")
+        self.assertEqual(policy_for("read_file", {"shell": "deny"}), "allow")
+        # garbage override value falls back to the built-in policy
+        self.assertEqual(policy_for("shell", {"shell": "bogus"}), "ask")
+
+    def test_deny_path_not_executed(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "out.txt"
+            res, ran = exec_tool("write_file",
+                                 {"path": str(p), "content": "hi"},
+                                 {"write_file": "deny"})
+            self.assertIn("denied by policy", res)
+            self.assertFalse(ran)
+            self.assertFalse(p.exists())  # tool really did not run
+
+    def test_ask_forced_yes_and_no(self):
+        res, ran = exec_tool("shell", {"command": "echo hi"}, None,
+                             ask_fn=lambda: "n", gate=True)
+        self.assertIn("skipped", res)
+        self.assertFalse(ran)
+        res, ran = exec_tool("shell", {"command": "echo hi"}, None,
+                             ask_fn=lambda: "y", gate=True)
+        self.assertIn("hi", res)
+        self.assertTrue(ran)
+
+    def test_ask_without_gate_runs(self):
+        # gate off (piped stdin / --yes) -> ask falls back to allow
+        res, ran = exec_tool("shell", {"command": "echo hi"}, None, gate=False)
+        self.assertIn("hi", res)
+        self.assertTrue(ran)
+
+
+class TestCompleter(unittest.TestCase):
+    def test_flag_completion(self):
+        self.assertEqual(repl_complete("--allo", 0), "--allow")
+        self.assertIsNone(repl_complete("--zzz", 0))
+
+    def test_tool_completion(self):
+        self.assertEqual(repl_complete("she", 0), "shell")
+
+    def test_empty_line(self):
+        self.assertIsNotNone(repl_complete("", 0))
+        self.assertIsNone(repl_complete("", 999))
+
+
+class TestConfigFile(unittest.TestCase):
+    def test_missing_file(self):
+        self.assertEqual(get_config_file("/nonexistent/argus/cfg.json"), {})
+
+    def test_precedence_flags_over_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfgp = Path(d) / "config.json"
+            cfgp.write_text(json.dumps({"model": "m-file", "max_steps": 7}))
+            cfg = get_config_file(cfgp)
+            args = argparse.Namespace(model=None, base_url=None, api_key=None,
+                                      max_steps=None)
+            resolve_settings(args, cfg)
+            self.assertEqual(args.model, "m-file")
+            self.assertEqual(args.max_steps, 7)
+            # CLI flags win over the file
+            args2 = argparse.Namespace(model="m-flag", base_url=None,
+                                       api_key=None, max_steps=3)
+            resolve_settings(args2, cfg)
+            self.assertEqual(args2.model, "m-flag")
+            self.assertEqual(args2.max_steps, 3)
+
+    def test_bad_json(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfgp = Path(d) / "config.json"
+            cfgp.write_text("not json{")
+            self.assertEqual(get_config_file(cfgp), {})
