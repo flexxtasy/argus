@@ -82,7 +82,7 @@ rerun with a narrower filter.
 - Separate what you verified from what you assume.
 
 Host: NixOS desktop. Ryzen 7 8700F, 62GB RAM, RTX 5070 Ti 16GB. Local model \
-served via Strata (OpenAI-compatible) on 127.0.0.1:8080."""
+served via Strata (OpenAI-compatible) on localhost:8080."""
 
 
 def system_prompt(extra: str = "") -> str:

@@ -135,7 +135,7 @@ class TestDelegateGuard(unittest.TestCase):
 class TestNmapGuard(unittest.TestCase):
     def test_missing_binary_path(self):
         with mock.patch("shutil.which", return_value=None):
-            out = t_nmap({"target": "127.0.0.1"})
+            out = t_nmap({"target": "localhost"})
         self.assertEqual(out, "ERROR: nmap not installed")
 
 

@@ -32,7 +32,7 @@ exactly three things:
 ## Quick start
 
     cd ~/Projects/argus
-    python3 argus.py "scan 192.168.1.50 and report open ports"   # one-shot
+    python3 argus.py "scan myhost and report open ports"   # one-shot
     python3 argus.py                                              # REPL
     python3 argus.py --continue                                  # resume
     python3 argus.py --json "what is 17*23?"                     # scripting
@@ -42,7 +42,7 @@ exactly three things:
 
 | Var | Default | Meaning |
 |---|---|---|
-| ARGUS_BASE_URL | http://127.0.0.1:8080/v1 | OpenAI-compatible endpoint |
+| ARGUS_BASE_URL | http://localhost:8080/v1 | OpenAI-compatible endpoint |
 | ARGUS_API_KEY | HERMES_CUSTOM_* from ~/.hermes/.env | bearer token |
 | ARGUS_MODEL | first model served by the endpoint | model id |
 | NO_COLOR | — | disable ANSI colors |
@@ -59,7 +59,7 @@ Markdown playbooks under `skills/`, indexed automatically:
 - red-team — NCL + pentest playbook (recon, web enum, cracking, privesc)
 - blue-team — hardening, log triage, Wazuh, incident response
 - homelab — topology and the gotchas that keep biting (Proxmox, media path,
-  127.0.0.1 bindings)
+  localhost bindings)
 
 Add one: drop `skills/<name>.md` with a `description:` frontmatter line. Done.
 

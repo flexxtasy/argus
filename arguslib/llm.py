@@ -37,7 +37,7 @@ def _hermes_key() -> str | None:
 
 def get_config(args) -> tuple[str, str, str]:
     base = (args.base_url or os.environ.get("ARGUS_BASE_URL")
-            or "http://127.0.0.1:8080/v1").rstrip("/")
+            or "http://localhost:8080/v1").rstrip("/")
     key = args.api_key or os.environ.get("ARGUS_API_KEY") or _hermes_key() or ""
     model = args.model or os.environ.get("ARGUS_MODEL")
     if not model:

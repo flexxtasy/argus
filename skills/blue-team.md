@@ -7,7 +7,7 @@ description: Blue-team playbook — hardening, log triage, Wazuh, incident respo
 
 ## Hardening checklist (new host)
 - SSH: key-only, `PermitRootLogin no`, non-default port optional; fail2ban or equivalents.
-- Bind services to 127.0.0.1 + reverse proxy / tailscale — do NOT loosen to 0.0.0.0 by reflex.
+- Bind services to localhost + reverse proxy / tailscale — do NOT loosen to all-interfaces by reflex.
 - Firewall: default deny inbound, allowlisted outbound; document every rule.
 - Updates: unattended-upgrades or a scheduled sweep; reboot-needed tracking (check kernel vs running).
 - Logging: rsyslog/journald → central collector (Wazuh) from day one.
