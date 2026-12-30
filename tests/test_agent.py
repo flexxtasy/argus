@@ -258,5 +258,83 @@ class TestAttachImage(unittest.TestCase):
         self.assertEqual(rec["role"], "user")
 
 
+class TestToolTimings(unittest.TestCase):
+    """Feature 1: per-tool {name: {n, secs}} accumulation + telemetry field."""
+
+    def test_run_turn_accumulates_tool_times(self):
+        llm = [("", [{"id": "t1", "name": "shell",
+                      "args": '{"command": "echo hi"}'}], None),
+               ("done", [], {"prompt_tokens": 1, "completion_tokens": 1})]
+        with mock.patch.object(agent, "chat", side_effect=llm):
+            timings = {}
+            answer, steps, _ = agent.run_turn(
+                "b", "k", "m", [{"role": "user", "content": "hi"}],
+                max_steps=3, quiet=True, timings=timings)
+        self.assertEqual(answer, "done")
+        self.assertEqual(timings["shell"]["n"], 1)
+        self.assertIsInstance(timings["shell"]["secs"], float)
+        self.assertGreaterEqual(timings["shell"]["secs"], 0.0)
+
+    def test_telemetry_line_has_tools_field(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        tfile = Path(tmp.name) / "telemetry.jsonl"
+        with mock.patch.object(S, "TELEMETRY_FILE", tfile):
+            append_telemetry("s", "m", 1, {}, 0.5,
+                             {"shell": {"n": 2, "secs": 1.2345}})
+        rec = json.loads(tfile.read_text().splitlines()[0])
+        self.assertEqual(rec["tools"], {"shell": {"n": 2, "secs": 1.234}})
+
+    def test_telemetry_tools_empty_when_none(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        tfile = Path(tmp.name) / "telemetry.jsonl"
+        with mock.patch.object(S, "TELEMETRY_FILE", tfile):
+            append_telemetry("s", "m", 1, {}, 0.5)
+        rec = json.loads(tfile.read_text().splitlines()[0])
+        self.assertEqual(rec["tools"], {})
+
+
+class TestJsonRepair(unittest.TestCase):
+    """Feature 2: ONE malformed-args repair round, then error fallback."""
+
+    def _turn(self, llm, msgs):
+        with mock.patch.object(agent, "chat", side_effect=llm):
+            return agent.run_turn("b", "k", "m", msgs,
+                                  max_steps=4, quiet=True)
+
+    def test_repair_round_asks_for_valid_json(self):
+        llm = [("", [{"id": "t1", "name": "shell",
+                      "args": '{"command": "echo hi}'}], None),
+               ("", [{"id": "t2", "name": "shell",
+                      "args": '{"command": "echo hi"}'}], None),
+               ("done", [], {})]
+        msgs = [{"role": "user", "content": "hi"}]
+        answer, steps, _ = self._turn(llm, msgs)
+        self.assertEqual(answer, "done")
+        self.assertEqual(steps, 3)
+        users = [m.get("content") for m in msgs if m["role"] == "user"]
+        self.assertTrue(any(isinstance(c, str)
+                            and "malformed args" in c
+                            and "Re-emit it as valid JSON only." in c
+                            for c in users))
+        # the repaired call actually ran (no ERROR tool result)
+        tool_results = [m["content"] for m in msgs if m["role"] == "tool"]
+        self.assertTrue(all("ERROR" not in r for r in tool_results))
+
+    def test_second_failure_falls_back_to_error_result(self):
+        bad = '{"command": "echo hi}'
+        llm = [("", [{"id": "t1", "name": "shell", "args": bad}], None),
+               ("", [{"id": "t2", "name": "shell", "args": bad}], None),
+               ("done", [], {})]
+        msgs = [{"role": "user", "content": "hi"}]
+        answer, steps, _ = self._turn(llm, msgs)
+        self.assertEqual(answer, "done")
+        self.assertEqual(steps, 3)
+        tool_results = [m["content"] for m in msgs if m["role"] == "tool"]
+        self.assertEqual(len(tool_results), 1)
+        self.assertIn("ERROR", tool_results[0])
+
+
 if __name__ == "__main__":
     unittest.main()

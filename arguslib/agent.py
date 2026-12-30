@@ -31,6 +31,10 @@ from arguslib.state import CHARS_PER_TOKEN, COMPACT_KEEP, COMPACT_THRESHOLD, COM
 
 from arguslib.tools import DISPATCH, TOOLS, coerce_args
 
+# Shared per-tool wall-time accumulator (per-tool telemetry); guarded
+# because run_turn dispatches tool calls in a ThreadPoolExecutor.
+_TOOL_LOCK = threading.Lock()
+
 
 def skill_names() -> str:
     return ", ".join(sorted(f.stem for f in SKILLS_DIR.glob("*.md")))
@@ -61,15 +65,18 @@ def telemetry_totals(path) -> tuple:
     return turns, pt, ct
 
 
-def append_telemetry(session, model, steps, usage, el) -> None:
+def append_telemetry(session, model, steps, usage, el, tool_times=None) -> None:
     """Append one JSON line (ts/session/model/steps/*tokens/elapsed/
-    compactions) to S.TELEMETRY_FILE, creating parent dirs as needed."""
+    compactions/tools) to S.TELEMETRY_FILE, creating parent dirs as needed.
+    tool_times: optional {name: {"n": int, "secs": float}} per-tool totals."""
     rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
            "session": str(session), "model": model, "steps": steps,
            "prompt_tokens": usage.get("prompt_tokens", 0),
            "completion_tokens": usage.get("completion_tokens", 0),
            "elapsed": round(el, 2),
-           "compactions": S.STATS["compactions"]}
+           "compactions": S.STATS["compactions"],
+           "tools": {k: {"n": v["n"], "secs": round(v["secs"], 3)}
+                     for k, v in (tool_times or {}).items()}}
     S.TELEMETRY_FILE.parent.mkdir(parents=True, exist_ok=True)
     with S.TELEMETRY_FILE.open("a") as tf:
         tf.write(json.dumps(rec) + "\n")
@@ -205,7 +212,8 @@ def compact(base, key, model, messages, session_fh=None, force=False):
     return True
 
 
-def exec_tool(name, a, overrides=None, ask_fn=None, gate=False):
+def exec_tool(name, a, overrides=None, ask_fn=None, gate=False,
+               abort_fn=None):
     """Policy gate + dispatch. Returns (result, ran):
     - deny          -> error string, tool NOT executed
     - ask + gate on -> y/n prompt; approved -> run, else skipped
@@ -215,6 +223,11 @@ def exec_tool(name, a, overrides=None, ask_fn=None, gate=False):
     pol = policy_for(name, overrides)
     if pol == "deny":
         return f"tool {name} denied by policy", False
+    # One-shot safety gate: any destructive shell command hands off to
+    # abort_fn (main exits 2) before the policy prompt would run it.
+    if abort_fn is not None and name == "shell" and DESTRUCTIVE_RE.search(
+            str(a.get("command", ""))):
+        abort_fn(a["command"])
     if pol == "ask" and gate:
         preview = json.dumps(a, ensure_ascii=False)[:140].replace("\n", " ")
         note = ""
@@ -229,31 +242,49 @@ def exec_tool(name, a, overrides=None, ask_fn=None, gate=False):
     return DISPATCH[name](a), True
 
 
-def _run_tool_call(tc, overrides, ask_fn):
-    """Parse args + gate + dispatch ONE tool call. Returns the result string;
-    never raises (tool-level crashes become ERROR: strings)."""
+def _parse_tool_args(tc):
+    """json.loads + coerce_args for ONE tool call. Returns (args, err):
+    err is None on success, an ERROR string on malformed args."""
     try:
         a = json.loads(tc["args"]) if tc["args"].strip() else {}
-        a, cerr = coerce_args(tc["name"], a)
+    except json.JSONDecodeError as e:
+        return None, f"ERROR: bad JSON args ({e}). Retry the call."
+    return coerce_args(tc["name"], a)
+
+
+def _run_tool_call(tc, overrides, ask_fn, timings=None, abort_fn=None):
+    """Parse args + gate + dispatch ONE tool call. Returns the result string;
+    never raises (tool-level crashes become ERROR: strings). Wall time per
+    tool name accumulates in the shared `timings` dict under _TOOL_LOCK
+    (safe inside the parallel dispatch threads too)."""
+    try:
+        a, cerr = _parse_tool_args(tc)
         if cerr:
             return cerr
+        t0 = time.perf_counter()
         result, _ran = exec_tool(tc["name"], a, overrides, ask_fn,
-                                 S.APPROVE_GATE)
+                                 S.APPROVE_GATE, abort_fn)
+        if timings is not None:
+            with _TOOL_LOCK:
+                e = timings.setdefault(tc["name"], {"n": 0, "secs": 0.0})
+                e["n"] += 1
+                e["secs"] += time.perf_counter() - t0
         return result
     except KeyError:
         return f"ERROR: unknown tool '{tc['name']}'"
-    except json.JSONDecodeError as e:
-        return f"ERROR: bad JSON args ({e}). Retry the call."
     except Exception as e:  # tool-level crash should not kill the turn
         return f"ERROR: {type(e).__name__}: {e}"
 
 
 def run_turn(base, key, model, messages, max_steps=MAX_STEPS, quiet=False,
              session_fh=None, think=False, system_extra="", overrides=None,
-             ask_fn=None):
+             ask_fn=None, timings=None, abort_fn=None):
     usage = {"prompt_tokens": 0, "completion_tokens": 0}
     last_prompt = 0
     steps = 0
+    if timings is None:
+        timings = {}
+    repair_used = False
     boxed = LIVE_STREAM and not quiet
     if boxed:
         print(_rule_top())
@@ -296,6 +327,22 @@ def run_turn(base, key, model, messages, max_steps=MAX_STEPS, quiet=False,
         if session_fh:
             session_fh.write(json.dumps(messages[-1]) + "\n")
             session_fh.flush()
+        # JSON repair round: malformed tool-call args get exactly ONE
+        # re-request ("re-emit it as valid JSON only") before we fall back
+        # to the normal error tool result. Never raises.
+        errs = [e for _, e in (_parse_tool_args(tc) for tc in calls) if e]
+        if errs and not repair_used:
+            repair_used = True
+            rmsg = {"role": "user",
+                    "content": ("Your last tool call had malformed args: "
+                                + errs[0].removeprefix("ERROR: ")
+                                + ". Re-emit it as valid JSON only.")}
+            messages.append(rmsg)
+            if session_fh:
+                session_fh.write(json.dumps(rmsg) + "\n")
+                session_fh.flush()
+            continue
+        repair_used = not errs
         if not quiet:
             for tc in calls:
                 arg_preview = tc["args"][:120].replace("\n", " ")
@@ -305,11 +352,13 @@ def run_turn(base, key, model, messages, max_steps=MAX_STEPS, quiet=False,
         # sequential path. The shell's cwd state file is guarded by
         # tools.SHELL_LOCK, so concurrent shell calls just serialize.
         if len(calls) == 1:
-            results = [_run_tool_call(calls[0], overrides, ask_fn)]
+            results = [_run_tool_call(calls[0], overrides, ask_fn,
+                                      timings, abort_fn)]
         else:
             with concurrent.futures.ThreadPoolExecutor(
                     max_workers=min(len(calls), 8)) as ex:
-                futs = [ex.submit(_run_tool_call, tc, overrides, ask_fn)
+                futs = [ex.submit(_run_tool_call, tc, overrides, ask_fn,
+                                  timings, abort_fn)
                         for tc in calls]
                 results = [f.result() for f in futs]
         for tc, result in zip(calls, results):
@@ -495,6 +544,16 @@ def main():
     quiet = args.as_json
 
     session_totals = {"steps": 0, "prompt": 0, "completion": 0}
+    timings = {}
+
+    def _abort(cmd):
+        # One-shot safety gate: destructive shell commands abort with
+        # exit 2 unless --yes (the REPL keeps its interactive y/n gate).
+        sys.stderr.write(f"argus: destructive command aborted "
+                         f"(rerun with --yes): {cmd}\n")
+        sys.exit(2)
+
+    abort_fn = None if args.yes else _abort
 
     def run(prompt: str):
         t0 = time.time()
@@ -503,12 +562,12 @@ def main():
         fh.flush()
         answer, steps, usage = run_turn(base, key, model, msgs, args.max_steps,
                                         quiet, fh, args.think, args.system,
-                                        overrides)
+                                        overrides, None, timings, abort_fn)
         el = time.time() - t0
         session_totals["steps"] += steps
         session_totals["prompt"] += usage.get("prompt_tokens", 0)
         session_totals["completion"] += usage.get("completion_tokens", 0)
-        append_telemetry(sess.stem, model, steps, usage, el)
+        append_telemetry(sess.stem, model, steps, usage, el, timings)
         return answer, steps, usage, el
 
     if args.prompt:

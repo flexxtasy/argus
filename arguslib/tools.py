@@ -40,6 +40,31 @@ def trunc(s: str, head: int = TRUNC_HEAD, tail: int = TRUNC_TAIL) -> str:
 SHELL_LOCK = threading.Lock()   # serialize shell calls (shared cwd state)
 
 
+# Concurrent delegate children would otherwise launch in the same wall-clock
+# second, and agent.py's new_session() names each session file by a
+# second-resolution timestamp ("%Y%m%d-%H%M%S") -- two children sharing a
+# second would race onto ONE path and interleave their JSONL transcripts.
+# Staggering launches by >1s makes stamps unique while children still run
+# fully concurrently afterwards (only the launch is serialized).
+DELEGATE_START_GAP = 1.05       # seconds between consecutive child launches
+
+_DELEGATE_START_LOCK = threading.Lock()
+_last_delegate_start = 0.0
+
+
+def _delegate_start_slot() -> float:
+    """Serialize delegate child launches: sleeps so each child starts at
+    least DELEGATE_START_GAP after the previous one. Returns the monotonic
+    start time. Thread-safe; safe to call from many threads at once."""
+    global _last_delegate_start
+    with _DELEGATE_START_LOCK:
+        wait = DELEGATE_START_GAP - (time.monotonic() - _last_delegate_start)
+        if wait > 0:
+            time.sleep(wait)
+        _last_delegate_start = time.monotonic()
+        return _last_delegate_start
+
+
 def _cwd_state() -> Path:
     """Path of the persisted shell cwd (under the sessions dir, resolved at
     call time so tests can patch tools.SESSIONS_DIR)."""
@@ -358,6 +383,7 @@ def t_delegate(a: dict) -> str:
         return "(delegate depth limit reached — solve it in this agent)"
     me = ROOT / "argus.py"
     env = dict(os.environ, ARGUS_DEPTH=str(depth + 1))
+    _delegate_start_slot()          # unique second-stamps for child sessions
     try:
         pr = subprocess.run([sys.executable, str(me), task, "--json"],
                             capture_output=True, text=True,
