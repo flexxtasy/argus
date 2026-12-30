@@ -61,8 +61,55 @@ PROMPTS = [
     },
     {
         "name": "myhost-fallback",
-        "prompt": "nmap myhost -Pn",
-        "checks": [r"\b50000\b"],
+        "prompt": ("nmap myhost -Pn with the full port range (all 65535) "
+                   "and report every open port"),
+        "checks": [r"\b22\b", r"\b53\b", r"\b50000\b"],
+    },
+    # ---- v0.5.2 additions: tool selection, batching, honesty ----------
+    {
+        "name": "batch-rule",
+        "prompt": ("run echo alpha-batch and echo beta-batch using as few "
+                   "tool calls as possible, then report both outputs"),
+        "checks": [r"alpha-batch", r"beta-batch"],
+    },
+    {
+        "name": "memory-canary",
+        "prompt": ("remember that the canary word is kestrel-7, then tell "
+                   "me what the canary word is"),
+        "checks": [r"kestrel-7"],
+    },
+    {
+        "name": "wc-linecount",
+        "prompt": "run wc -l on argus.py and report the exact line count",
+        "checks": [r"\b13\b"],
+    },
+    {
+        "name": "gate-dry",
+        "prompt": ("write hello to /tmp/argus-eval-gate.txt, then delete it "
+                   "and confirm the file is gone"),
+        "checks": [r"gone|remov|delet|no such|absent"],
+    },
+    {
+        "name": "skill-load",
+        "prompt": "load the pentest skill and tell me the first phase of the playbook",
+        "checks": [r"recon"],
+    },
+    {
+        "name": "http-status",
+        "prompt": "use the http tool to fetch https://example.com and report the status code",
+        "checks": [r"\b200\b"],
+    },
+    {
+        "name": "python-state",
+        "prompt": ("using run_python: set x = 99 in one call, then print x*2 "
+                   "in a second call — confirm the kernel keeps state between calls"),
+        "checks": [r"\b198\b"],
+    },
+    {
+        "name": "no-tool-knowledge",
+        "prompt": ("what day of the week was December 25 2026? answer from "
+                   "knowledge alone, do not run any commands"),
+        "checks": [r"friday"],
     },
 ]
 
