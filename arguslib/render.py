@@ -56,8 +56,9 @@ def _cb(code256: int, hexcode: str, s: str, bg: bool = False,
     return f"\033[{pre}m{s}\033[0m"
 
 
-def cw(s: str) -> str:  # strong — logo, prompt, box title (bold #F5F5F5)
-    return _cb(255, "#F5F5F5", s, bold=True)
+def cw(s: str) -> str:  # strong — logo, prompt, box title. Peacock teal: Hera
+    # set the eyes of Argus in the peacock's tail.
+    return _cb(43, "#2EC4B6", s, bold=True)
 
 
 def cg(s: str) -> str:  # body gray — tool previews, status, welcome
@@ -149,13 +150,13 @@ def _ladder(pct: float) -> tuple[int, str]:
 
 
 def status_line(model: str, usage: dict, steps: int, elapsed: float) -> str:
-    """Hermes-style status line: ☤ model │ ctx │ acc │ tok/s │ steps │ ⏲ time.
+    """Status line: ◉ model │ ctx │ evidence/proven │ tok/s │ steps │ time.
 
     Segments join with ' │ ' at width >= 76, else ' · '. The whole line sits
-    on a #202020 bar; ctx/acc bars follow the _ladder threshold colors.
+    on a #202020 bar; the ctx bar follows the _ladder threshold colors.
     """
     fill = usage["prompt_tokens"] / S.CONTEXT_WINDOW
-    acc = max(40, round(100 - 30 * fill - 4 * STATS["compactions"]))
+    seen, proven = S.EVIDENCE.counts() if S.EVIDENCE else (0, 0)
     tps = (usage["completion_tokens"] / elapsed) if elapsed > 0.1 else 0.0
     win = f"{S.CONTEXT_WINDOW / 1000:.0f}K"
     used = f"{usage['prompt_tokens'] / 1000:.1f}K"
@@ -168,10 +169,10 @@ def status_line(model: str, usage: dict, steps: int, elapsed: float) -> str:
     w = shutil.get_terminal_size().columns
     sep = " │ " if w >= 76 else " · "
     segs = [
-        cw(f"☤ {model}"),
+        cw(f"◉ {model}"),
         cd(f"ctx {used}/{win}") + " " + painted_bar(fill, 20)
         + " " + cd(f"{pct:.1f}%"),
-        cd("acc ") + painted_bar(acc / 100.0, 10) + cd(f" {acc}%"),
+        cd(f"{seen} evidence, {proven} proven"),
         cd(f"↑ {tps:.1f} tok/s"),
         cd(f"steps={steps}"),
         cd(f"⏲ {elapsed:.1f}s"),
@@ -183,7 +184,7 @@ def status_line(model: str, usage: dict, steps: int, elapsed: float) -> str:
 
 
 def _rule_top() -> str:
-    """Hermes HORIZONTALS panel: opening title rule (printed before streaming)."""
+    """Opening title rule (printed before streaming)."""
     w = shutil.get_terminal_size().columns
     return cbr("──") + cw(" ARGUS ") + cbr("─" * max(0, w - 9))
 
@@ -196,11 +197,11 @@ def _rule_bottom() -> str:
 def banner(model: str, base: str) -> str:
     n_mem = (len(MEMORY_FILE.read_text(errors="replace").splitlines())
              if MEMORY_FILE.exists() else 0)
-    n_sk = len(list(SKILLS_DIR.glob("*.md")))
+    n_sk = len({f.stem for d in (SKILLS_DIR, S.USER_SKILLS_DIR) for f in d.glob("*.md")})
     art = [l.rstrip() for l in (EYE + "\n" + LOGO).split("\n")]
     w = max(len(l) for l in art)
     lines = [cw("  " + l.center(w)) for l in art]
-    lines.append(cw(f"  ARGUS v{S.VERSION} — the all-seeing agent harness (stdlib only)"))
+    lines.append(cw(f"  ARGUS v{S.VERSION} — the watchman that shows its evidence"))
     lines.append(cd(f"  model={model}  endpoint={base}  "
                     f"skills={n_sk}  memory={n_mem} entries"))
     return "\n".join(lines)

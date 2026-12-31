@@ -6,3 +6,10 @@ __pycache__/
 telemetry.jsonl
 tests/memory.jsonl
 tests/sessions/
+
+# private: scan output, evidence, network baselines
+evidence/
+watch/
+reports/
+bench/
+eval/results.jsonl

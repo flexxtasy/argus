@@ -98,7 +98,7 @@ def _unbuffered(cmd: str) -> str:
 
 
 def coerce_args(name: str, args: dict):
-    """Hermes-style schema-guided repair: coerce string-typed ints/bools/arrays
+    """Schema-guided repair: coerce string-typed ints/bools/arrays
     the model emitted wrong, and refuse missing required fields BY NAME before
     the handler runs. Originals kept when a repair is not unambiguous."""
     schema = next((t for t in TOOLS if t["function"]["name"] == name), None)
@@ -267,6 +267,47 @@ def in_scope(target: str) -> bool:
     return bool(addrs) and all(_ip_in(nets, ip) for ip in addrs)
 
 
+# Programs that send traffic at a target. Best effort: it catches an honest
+# mistake or a confused model, not someone determined to hide a target.
+SCANNERS = re.compile(r"(?<![\w./-])(?:[\w./-]*/)?(?:nmap|masscan|rustscan|hydra|medusa|"
+                      r"gobuster|ffuf|feroxbuster|nikto|sqlmap|wpscan|whatweb|"
+                      r"wafw00f|enum4linux|crackmapexec|netexec|nuclei)(?![\w.-])")
+
+
+def shell_scope_violation(code: str) -> str:
+    """First out-of-scope target a scanner command names, or ''."""
+    if not SCANNERS.search(code):
+        return ""
+    found = re.findall(r"[a-z][a-z0-9+.-]*://(?:[^/@\s'\"]*@)?([\w.-]+)", code, re.I)
+    found += re.findall(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,2}|-\d{1,3})?(?![\w.])", code)
+    for t in found:
+        if not in_scope(t):
+            return t
+    # Bare names: only refuse ones that really resolve, wordlist.txt does not.
+    for t in re.findall(r"(?<![\w./@-])[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}(?![\w./-])", code, re.I):
+        try:
+            socket.getaddrinfo(t, None)
+        except OSError:
+            continue
+        if not in_scope(t):
+            return t
+    return ""
+
+
+class _ScopedRedirect(urllib.request.HTTPRedirectHandler):
+    """A target must not be able to bounce us to a host outside the scope."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        host = urllib.parse.urlsplit(newurl).hostname or ""
+        if not in_scope(host):
+            raise PermissionError(f"redirect to {host}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _http_open(req):
+    return urllib.request.build_opener(_ScopedRedirect).open(req, timeout=30)
+
+
 def _scope_refusal(target) -> str:
     return (f"REFUSED: {target} is outside the configured scope ({', '.join(map(str, S.SCOPE))}). "
             "Add it to \"scope\" in ~/.config/argus/config.json if you are authorized to test it.")
@@ -281,13 +322,16 @@ NMAP_PROFILES = {"top1000": [], "full": ["-p-"],
 def t_nmap(a: dict) -> str:
     if not shutil.which("nmap"):
         return "ERROR: nmap not installed"
-    if not in_scope(a["target"]):
+    if str(a["target"]).startswith("-") or not in_scope(a["target"]):
         return _scope_refusal(a["target"])
     flags = NMAP_PROFILES.get(str(a.get("profile", "top1000")), [])
     cmd = ["nmap", "-Pn"] + flags
     if a.get("ports"):
         cmd += ["-p", str(a["ports"])]
     if a.get("script"):
+        # Names only: a path here would run any Lua file the model wrote.
+        if not re.fullmatch(r"[\w, -]+", str(a["script"])):
+            return "REFUSED: script takes NSE script or category names, not paths"
         cmd += ["--script", str(a["script"])]
     cmd.append(a["target"])
     timeout = min(int(a.get("timeout") or 300), 600)
@@ -300,18 +344,23 @@ def t_nmap(a: dict) -> str:
 
 
 def t_http(a: dict) -> str:
-    host = urllib.parse.urlsplit(a["url"]).hostname or ""
+    parts = urllib.parse.urlsplit(a["url"])
+    host = parts.hostname or ""
+    if parts.scheme not in ("http", "https"):
+        return "REFUSED: only http and https URLs"
     if not in_scope(host):
         return _scope_refusal(host or a["url"])
     req = urllib.request.Request(a["url"], method=a.get("method", "GET"),
                                  headers={"User-Agent": f"argus/{S.VERSION} pentest recon"})
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with _http_open(req) as r:
             status, headers = r.status, dict(r.headers)
             body = r.read(4000).decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         status, headers = e.code, dict(e.headers)
         body = e.read(2000).decode("utf-8", "replace")
+    except PermissionError as e:
+        return _scope_refusal(e)
     except Exception as e:
         return f"ERROR: {type(e).__name__}: {e}"
     hs = "\n".join(f"{k}: {v}" for k, v in list(headers.items())[:14])
@@ -345,23 +394,28 @@ def t_search(a: dict) -> str:
     limit = min(int(a.get("limit") or 50), 200)
     rg = shutil.which("rg")
     if rg:
-        cmd = [rg, "-n", "--no-heading", "--max-columns", "200", pattern, path]
+        cmd = [rg, "-n", "--no-heading", "--max-columns", "200"]
         if a.get("glob"):
             cmd += ["-g", a["glob"]]
-        cmd += ["|", "head", "-n", str(limit)]
     else:
-        cmd = ["grep", "-rn", "--line-number", pattern, path,
-               "|", "head", "-n", str(limit)]
+        cmd = ["grep", "-rnE"]
         if a.get("glob"):
             cmd += ["--include", a["glob"]]
-    p = subprocess.run(" ".join(cmd), shell=True, capture_output=True, text=True)
-    out = (p.stdout or "") + (p.stderr or "")
+    # No shell here: this tool is always allowed, so a pattern such as
+    # "x; rm -rf ~" must stay a pattern.
+    cmd += ["-e", str(pattern), "--", str(Path(path).expanduser())]
+    p = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+    out = "\n".join((p.stdout or "").splitlines()[:limit]) + (p.stderr or "")
     return trunc(out or "(no matches)")
 
 
 def t_skill(a: dict) -> str:
     name = a.get("name", "").strip().lower()
-    f = SKILLS_DIR / f"{name}.md"
+    if not re.fullmatch(r"[\w-]+", name):
+        return "ERROR: bad skill name"
+    f = S.USER_SKILLS_DIR / f"{name}.md"
+    if not f.exists():
+        f = SKILLS_DIR / f"{name}.md"
     if not f.exists():
         from arguslib.agent import skill_names
         return f"ERROR: no skill '{name}'. Available: {skill_names()}"
@@ -493,7 +547,13 @@ def t_delegate(a: dict) -> str:
         return trunc((pr.stdout or "") + (pr.stderr or "") or "(sub-agent failed)")
 
 
-DISPATCH = {"shell": t_shell, "read_file": t_read, "write_file": t_write,
+def t_finding(a: dict) -> str:
+    if S.EVIDENCE is None:
+        return "ERROR: no evidence ledger in this session"
+    return S.EVIDENCE.file_finding(a)
+
+
+DISPATCH = {"finding": t_finding, "shell": t_shell, "read_file": t_read, "write_file": t_write,
             "search": t_search, "load_skill": t_skill, "remember": t_remember,
             "run_python": t_python, "search_history": t_hist,
             "delegate": t_delegate, "jobs": t_jobs, "nmap": t_nmap,
@@ -508,6 +568,18 @@ def _schema(name, desc, props, required):
 
 
 TOOLS = [
+    _schema("finding", "Prove one security finding. Tool results start with an "
+            "evidence id like [E3]. The harness accepts the finding only if "
+            "quote appears word for word in that evidence, so copy one short "
+            "line of real output. File each issue you intend to report.",
+            {"title": {"type": "string"},
+             "target": {"type": "string", "description": "host or URL"},
+             "severity": {"type": "string",
+                          "enum": ["critical", "high", "medium", "low", "info"]},
+             "evidence_id": {"type": "string", "description": "e.g. E3"},
+             "quote": {"type": "string", "description": "exact text from that output"},
+             "fix": {"type": "string", "description": "one-line remediation"}},
+            ["title", "target", "severity", "evidence_id", "quote"]),
     _schema("shell", "Run a bash command on the local box. Chain commands "
             "with && or ; in ONE call instead of round-tripping. bg:true "
             "detaches long jobs (nmap, scans, cracks) — then jobs action=wait.",

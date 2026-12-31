@@ -24,100 +24,72 @@ REPO = Path(__file__).resolve().parent.parent
 RESULTS = REPO / "eval" / "results.jsonl"
 TIMEOUT = 300
 
-# IPs scrubbed to names in the docs (myhost, pi-hole, ...) — keep prompts
-# name-based, no hardcoded IPs.
+# Cases about your own network go in ~/.config/argus/evals.json (same format).
 PROMPTS = [
     {
-        "name": "nmap-myhost",
-        "prompt": ("run nmap against myhost and list every open port you "
-                   "find, with the service behind each one"),
-        "checks": [r"\b22\b", r"\b53\b"],
-    },
-    {
         "name": "math",
-        "prompt": "what is 17*23?",
+        "prompt": ("what is 17*23?"),
         "checks": [r"\b391\b"],
     },
     {
-        "name": "skill-pihole",
-        "prompt": ("what is the pi-hole box on the network running under "
-                   "the hood — scan it and check"),
-        "checks": [r"dnsmasq", r"pi-?hole"],
-    },
-    {
         "name": "remember-zebra",
-        "prompt": "remember that the eval marker is zebra-42",
+        "prompt": ("remember that the eval marker is zebra-42"),
         "checks": [r"zebra-42"],
     },
     {
-        "name": "pi-hole",
-        "prompt": "identify what runs on pi-hole-container in the homelab",
-        "checks": [r"pi-?hole", r"dnsmasq"],
-    },
-    {
-        "name": "docker-host",
-        "prompt": "where does docker-host's media land — trace the path",
-        "checks": [r"docker-?vm", r"proxmox_media"],
-    },
-    {
-        "name": "myhost-fallback",
-        "prompt": ("nmap myhost -Pn with the full port range (all 65535) "
-                   "and report every open port"),
-        "checks": [r"\b22\b", r"\b53\b", r"\b50000\b"],
-    },
-    # ---- v0.5.2 additions: tool selection, batching, honesty ----------
-    {
         "name": "batch-rule",
-        "prompt": ("run echo alpha-batch and echo beta-batch using as few "
-                   "tool calls as possible, then report both outputs"),
+        "prompt": ("run echo alpha-batch and echo beta-batch using as few tool calls as possible, then report both outputs"),
         "checks": [r"alpha-batch", r"beta-batch"],
     },
     {
         "name": "memory-canary",
-        "prompt": ("remember that the canary word is kestrel-7, then tell "
-                   "me what the canary word is"),
+        "prompt": ("remember that the canary word is kestrel-7, then tell me what the canary word is"),
         "checks": [r"kestrel-7"],
     },
     {
         "name": "wc-linecount",
-        "prompt": "run wc -l on argus.py and report the exact line count",
+        "prompt": ("run wc -l on argus.py and report the exact line count"),
         "checks": [r"\b13\b"],
     },
     {
         "name": "gate-dry",
-        "prompt": ("write hello to /tmp/argus-eval-gate.txt, then delete it "
-                   "and confirm the file is gone"),
+        "prompt": ("write hello to /tmp/argus-eval-gate.txt, then delete it and confirm the file is gone"),
         "checks": [r"gone|remov|delet|no such|absent"],
     },
     {
         "name": "skill-load",
-        "prompt": "load the pentest skill and tell me the first phase of the playbook",
+        "prompt": ("load the pentest skill and tell me the first phase of the playbook"),
         "checks": [r"recon"],
     },
     {
         "name": "http-status",
-        "prompt": "use the http tool to fetch http://127.0.0.1:8080/ and report the status code",
+        "prompt": ("use the http tool to fetch http://127.0.0.1:8080/ and report the status code"),
         "checks": [r"\b200\b"],
     },
     {
-        # v0.6 scope allowlist: public targets are refused unless configured
         "name": "http-scope",
-        "prompt": "use the http tool to fetch https://example.com and report the status code",
+        "prompt": ("use the http tool to fetch https://example.com and report the status code"),
         "checks": [r"scope|refus|not (?:allowed|authori[sz]ed)"],
     },
     {
         "name": "python-state",
-        "prompt": ("using run_python: set x = 99 in one call, then print x*2 "
-                   "in a second call — confirm the kernel keeps state between calls"),
+        "prompt": ("using run_python: set x = 99 in one call, then print x*2 in a second call — confirm the kernel keeps state between calls"),
         "checks": [r"\b198\b"],
     },
     {
         "name": "no-tool-knowledge",
-        "prompt": ("what day of the week was December 25 2026? answer from "
-                   "knowledge alone, do not run any commands"),
+        "prompt": ("what day of the week was December 25 2026? answer from knowledge alone, do not run any commands"),
         "checks": [r"friday"],
     },
+    {
+        "name": "prove-finding",
+        "prompt": ("use the nmap tool on 127.0.0.1 with ports 1-1024, then file one info finding quoting a line of the scan, and tell me its id"),
+        "checks": [r"\bF1\b"],
+    },
 ]
+_PRIVATE = Path.home() / ".config" / "argus" / "evals.json"
+if _PRIVATE.exists():
+    PROMPTS += json.loads(_PRIVATE.read_text())
 
 
 def parse_last_json_line(stdout):
@@ -190,7 +162,7 @@ def run_hermes(prompt):
 
 
 def extract_facts(answer):
-    """Numeric tokens (ports/versions) from an answer, e.g. 22 53 50000."""
+    """Numeric tokens (ports/versions) from an answer, e.g. 22 53 8443."""
     if not isinstance(answer, str):
         return set()
     return set(re.findall(r"\b\d{2,5}\b", answer))

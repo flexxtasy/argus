@@ -22,6 +22,12 @@ SKILLS_DIR = ROOT / "skills"
 
 
 SESSIONS_DIR = ROOT / "sessions"
+EVIDENCE_DIR = ROOT / "evidence"      # hash-chained ledgers, one per session
+WATCH_DIR = ROOT / "watch"            # network baselines for `argus watch`
+# Private playbooks (your topology, your hosts) live outside the repo and win
+# over a public skill of the same name.
+USER_SKILLS_DIR = Path.home() / ".config" / "argus" / "skills"
+EVIDENCE = None                       # the session's evidence.Ledger (set by main)
 
 
 MEMORY_FILE = ROOT / "memory.jsonl"
@@ -90,7 +96,7 @@ def set_context_window(n) -> None:
         COMPACT_TOKENS = min(120_000, int(n * 0.85))
 
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 
 
 REASONING_EFFORT = "medium"   # sent on every call (config: reasoning_effort; --think = high)
@@ -177,7 +183,7 @@ POLICIES = {
     "shell": "ask", "run_python": "ask", "delegate": "ask", "write_file": "ask",
     "read_file": "allow", "search": "allow", "search_history": "allow",
     "load_skill": "allow", "remember": "allow", "jobs": "allow",
-    "nmap": "allow", "http": "allow",
+    "nmap": "allow", "http": "allow", "finding": "allow",
 }
 
 

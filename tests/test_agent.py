@@ -166,7 +166,8 @@ class TestSkillIndex(unittest.TestCase):
 
     def test_empty_dir(self):
         with tempfile.TemporaryDirectory() as d:
-            with mock.patch.object(agent, "SKILLS_DIR", Path(d)):
+            with mock.patch.object(agent, "SKILLS_DIR", Path(d)), \
+                 mock.patch.object(S, "USER_SKILLS_DIR", Path(d)):
                 self.assertEqual(skill_index(), "(none)")
 
 

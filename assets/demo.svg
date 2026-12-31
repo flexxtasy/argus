@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1020 404" width="1020" role="img" aria-label="Argus terminal demo"><rect width="1020" height="404" rx="10" fill="#10161C"/><circle cx="24" cy="22" r="6" fill="#FF5F57"/><circle cx="44" cy="22" r="6" fill="#FEBC2E"/><circle cx="64" cy="22" r="6" fill="#28C840"/><g font-family="ui-monospace,Menlo,Consolas,monospace" font-size="14" xml:space="preserve">
+<text x="24" y="58" fill="#F5F5F5">$ argus watch 127.0.0.1 --ports 18000-18010</text>
+<text x="24" y="80" fill="#2EC4B6">◉ baseline saved: 127.0.0.1, 1 host(s), 1 open port(s)</text>
+<text x="24" y="102" fill="#A9B4BE"></text>
+<text x="24" y="124" fill="#F5F5F5">$ argus watch 127.0.0.1</text>
+<text x="24" y="146" fill="#2EC4B6">◉ 127.0.0.1: 1 change(s) since 2026-12-31T14:22:25-06:00</text>
+<text x="24" y="168" fill="#FFB454">  + opened   127.0.0.1 18004/tcp unknown</text>
+<text x="24" y="190" fill="#A9B4BE"></text>
+<text x="24" y="212" fill="#F5F5F5">$ argus verify</text>
+<text x="24" y="234" fill="#2EC4B6">◉ 20261231-142227: intact, 2 observation(s), 1 proven finding(s)</text>
+<text x="24" y="256" fill="#A9B4BE"></text>
+<text x="24" y="278" fill="#F5F5F5">$ argus recheck</text>
+<text x="24" y="300" fill="#FFB454">! STILL THERE F1 [medium] Unexpected web server on port 18004: same output as before</text>
+<text x="24" y="322" fill="#A9B4BE"></text>
+<text x="24" y="344" fill="#F5F5F5">$ argus recheck        # after stopping that server</text>
+<text x="24" y="366" fill="#A9B4BE">- NOT SEEN    F1 [medium] Unexpected web server on port 18004: connection refused, nothing is listening there now</text>
+</g></svg>

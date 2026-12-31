@@ -18,8 +18,8 @@ description: Blue-team playbook — hardening, log triage, Wazuh, incident respo
 3. A running container is not a running service — check the process inside.
 4. Corroborate every "failing/dead" claim with a second command before declaring it.
 
-## Wazuh (Ramiro's SIEM)
-- Manager + agents; alerts live in the manager. Agents on the homelab VMs.
+## Wazuh (SIEM)
+- Manager + agents; alerts live in the manager.
 - Common detections: sshd failed logins, new SUIDs, file integrity (syscheck), rootcheck.
 - Triage: alert → affected agent → raw log on the agent → correlate with recent changes.
 
