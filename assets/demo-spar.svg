@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 580" width="1060" role="img" aria-label="Argus terminal demo"><rect width="1060" height="580" rx="10" fill="#10161C"/><circle cx="24" cy="22" r="6" fill="#FF5F57"/><circle cx="44" cy="22" r="6" fill="#FEBC2E"/><circle cx="64" cy="22" r="6" fill="#28C840"/><g font-family="ui-monospace,Menlo,Consolas,monospace" font-size="14" xml:space="preserve">
+<text x="24" y="58" fill="#F5F5F5">$ argus spar start --drill new-user --now      # a test round; normally --within 30m</text>
+<text x="24" y="80" fill="#2EC4B6">◉ Round 20261231-152306-7004 started. Sealed: 1c70d2e403689059…</text>
+<text x="24" y="102" fill="#A9B4BE">  Something may happen on argus-range before 15:23:46.</text>
+<text x="24" y="124" fill="#A9B4BE"></text>
+<text x="24" y="146" fill="#F5F5F5">$ argus spar answer</text>
+<text x="24" y="168" fill="#2EC4B6">◉ Round 20261231-152306-7004: 100/100   (seal 1c70d2e40368… checked, intact)</text>
+<text x="24" y="190" fill="#A9B4BE">  What:   New user account created (backdoor account) (level 2)</text>
+<text x="24" y="212" fill="#A9B4BE">          you said: New user account created (backdoor account) ✓  +50</text>
+<text x="24" y="234" fill="#A9B4BE">  When:   15:23:09   you said 15:23:00 (9 s off)  +20</text>
+<text x="24" y="256" fill="#A9B4BE">  Detail: matched &#x27;svc-backup&#x27;  +30</text>
+<text x="24" y="278" fill="#A9B4BE"></text>
+<text x="24" y="300" fill="#A9B4BE">  The line you could have found:</text>
+<text x="24" y="322" fill="#A9B4BE">    …argus-range useradd[243]: new user: name=svc-backup, UID=1001, GID=1001, home=/home/svc-backup…</text>
+<text x="24" y="344" fill="#A9B4BE"></text>
+<text x="24" y="366" fill="#A9B4BE">  Wazuh raised 8 finding(s) in that window:</text>
+<text x="24" y="388" fill="#A9B4BE">      2 x [medium] File modified</text>
+<text x="24" y="410" fill="#A9B4BE">      1 x [medium] User added to privileged group sudo</text>
+<text x="24" y="432" fill="#A9B4BE">      3 x [low] File created</text>
+<text x="24" y="454" fill="#A9B4BE">      1 x [low] Group created</text>
+<text x="24" y="476" fill="#A9B4BE">      1 x [low] New user account created</text>
+<text x="24" y="498" fill="#A9B4BE"></text>
+<text x="24" y="520" fill="#A9B4BE">  Range cleaned up (1 change(s) undone).</text>
+<text x="24" y="542" fill="#A9B4BE">  Next time this drill will be harder (level 3).</text>
+</g></svg>

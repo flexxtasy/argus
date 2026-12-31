@@ -4,7 +4,7 @@ import html
 import sys
 
 lines = sys.stdin.read().rstrip("\n").split("\n")
-W, LH, TOP = 1020, 22, 58
+W, LH, TOP = 1060, 22, 58
 H = TOP + LH * len(lines) + 16
 
 

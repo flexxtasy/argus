@@ -2,7 +2,7 @@
 
 **A security agent that has to show its evidence, and a sparring partner that trains you to find it.**
 
-![Argus finding a new open port, proving it, and confirming the fix](assets/demo.svg)
+![A sparring round: Argus planted a backdoor account, the answer was sealed, and the reply is graded with the real log line and Wazuh findings](assets/demo-spar.svg)
 
 AI agents are good at sounding sure. In security work that is a problem: a
 confident report about a port nobody scanned is worse than no report. Argus is
@@ -68,6 +68,8 @@ The seal stops Argus from changing the answer. It cannot stop you from opening
 `spar/rounds/` early; that only cheats yourself.
 
 ## What makes it different
+
+![Argus watch finding a new open port, proving it, and confirming the fix](assets/demo-watch.svg)
 
 **Findings need proof.** Each observing tool call is saved to a hash-chained
 ledger as `E1`, `E2`, and so on. To file a finding, the model must cite one and
