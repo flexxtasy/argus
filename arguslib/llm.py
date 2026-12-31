@@ -40,15 +40,26 @@ def get_config(args) -> tuple[str, str, str]:
             or "http://localhost:8080/v1").rstrip("/")
     key = args.api_key or os.environ.get("ARGUS_API_KEY") or _hermes_key() or ""
     model = args.model or os.environ.get("ARGUS_MODEL")
+    served = discover_model(base, key)
+    if served:
+        S.set_context_window(served.get("context_length")
+                             or served.get("max_model_len"))
     if not model:
-        try:
-            req = urllib.request.Request(base + "/models",
-                                         headers={"Authorization": f"Bearer {key}"})
-            with urllib.request.urlopen(req, timeout=10) as r:
-                model = json.load(r)["data"][0]["id"]
-        except Exception:
-            model = "qwen4-35b-a3b-custom-uncensored"
+        model = (served or {}).get("id") or "local"
     return base, key, model
+
+
+def discover_model(base: str, key: str) -> dict | None:
+    """The first model the endpoint serves (/v1/models data[0]), or None.
+    Its context_length sizes the window bar and the compaction trigger."""
+    try:
+        req = urllib.request.Request(base + "/models",
+                                     headers={"Authorization": f"Bearer {key}"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            data = json.load(r).get("data") or []
+        return data[0] if data and isinstance(data[0], dict) else None
+    except Exception:
+        return None
 
 
 # ---- retry + cheap-model config (keys from the config file; see configure) ----
@@ -82,7 +93,7 @@ def _post(base: str, key: str, payload: dict):
 
 def chat(base: str, key: str, model: str, messages: list, tools=None,
          stream: bool = True, think: bool = False,
-         cfg: dict | None = None, role: str = "main"):
+         cfg: dict | None = None, role: str = "main", effort: str | None = None):
     """One completion call. Returns (content, tool_calls, usage).
 
     Retries up to RETRY_MAX times with exponential backoff
@@ -95,12 +106,18 @@ def chat(base: str, key: str, model: str, messages: list, tools=None,
         configure(cfg)
     if role == "compact" and CHEAP_MODEL:
         model = CHEAP_MODEL
+    # Always name an effort: Strata's NemoChonk (and Qwen4) default to HIGH
+    # when a request names none, which costs tokens on every step.
+    if think:
+        effort = "high"
+    elif effort is None:
+        effort = S.COMPACT_EFFORT if role == "compact" else S.REASONING_EFFORT
     S.ANSWER_BUF.clear()
     payload: dict = {"model": model, "messages": messages, "stream": stream}
     if tools:
         payload["tools"] = tools
-    if think:
-        payload["reasoning_effort"] = "high"
+    if effort:
+        payload["reasoning_effort"] = effort
     if stream:
         payload["stream_options"] = {"include_usage": True}
 

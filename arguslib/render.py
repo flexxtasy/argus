@@ -154,10 +154,10 @@ def status_line(model: str, usage: dict, steps: int, elapsed: float) -> str:
     Segments join with ' │ ' at width >= 76, else ' · '. The whole line sits
     on a #202020 bar; ctx/acc bars follow the _ladder threshold colors.
     """
-    fill = usage["prompt_tokens"] / CONTEXT_WINDOW
+    fill = usage["prompt_tokens"] / S.CONTEXT_WINDOW
     acc = max(40, round(100 - 30 * fill - 4 * STATS["compactions"]))
     tps = (usage["completion_tokens"] / elapsed) if elapsed > 0.1 else 0.0
-    win = f"{CONTEXT_WINDOW / 1000:.0f}K"
+    win = f"{S.CONTEXT_WINDOW / 1000:.0f}K"
     used = f"{usage['prompt_tokens'] / 1000:.1f}K"
     pct = fill * 100.0
 
@@ -200,7 +200,7 @@ def banner(model: str, base: str) -> str:
     art = [l.rstrip() for l in (EYE + "\n" + LOGO).split("\n")]
     w = max(len(l) for l in art)
     lines = [cw("  " + l.center(w)) for l in art]
-    lines.append(cw("  ARGUS v0.3.6 — the all-seeing agent harness (stdlib only)"))
+    lines.append(cw(f"  ARGUS v{S.VERSION} — the all-seeing agent harness (stdlib only)"))
     lines.append(cd(f"  model={model}  endpoint={base}  "
                     f"skills={n_sk}  memory={n_mem} entries"))
     return "\n".join(lines)

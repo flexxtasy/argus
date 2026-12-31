@@ -74,7 +74,41 @@ SUMMARY_MARK = "[Summary of earlier turns, provided for context.]"
 TOOL_BUDGET = 24000      # chars of tool output per turn before collapsing
 
 
-CONTEXT_WINDOW = 262144   # Strata serves 262K context
+CONTEXT_WINDOW = 262144   # default; replaced by the endpoint's context_length (set_context_window)
+
+
+def set_context_window(n) -> None:
+    """Adopt the window the endpoint reports (/v1/models context_length) and
+    keep the compaction trigger safely below it (85%, capped at 120K)."""
+    global CONTEXT_WINDOW, COMPACT_TOKENS
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        return
+    if n > 0:
+        CONTEXT_WINDOW = n
+        COMPACT_TOKENS = min(120_000, int(n * 0.85))
+
+
+VERSION = "0.6.0"
+
+
+REASONING_EFFORT = "medium"   # sent on every call (config: reasoning_effort; --think = high)
+
+
+COMPACT_EFFORT = "none"       # summaries need no thinking
+
+
+# Targets the nmap/http tools may touch (config: scope). CIDRs, exact
+# hostnames, or "*" for anything. Default: loopback + private ranges only.
+SCOPE = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+         "::1/128", "fc00::/7"]
+
+
+JOB_WAIT_MAX = 600        # cap for jobs(action=wait, timeout=N)
+
+
+PY_TIMEOUT = 120          # run_python wall-clock limit (pure-Python code)
 
 
 DELEGATE_TIMEOUT = 900    # seconds a sub-agent may run before we cut it loose
@@ -101,9 +135,13 @@ JOB_SEQ = 0
 
 
 DESTRUCTIVE_RE = re.compile(
-    r"(rm\s+-[rf]{1,2}\b|mkfs\b|dd\s+if=|reboot\b|shutdown\b|poweroff\b|"
+    r"(\brm\s+(?:-{1,2}[\w-]+\s+)*-(?:[a-z]*[rf][a-z]*|-recursive|-force)\b|"
+    r"mkfs\b|wipefs\b|shred\b|dd\s+if=|reboot\b|shutdown\b|poweroff\b|"
+    r"find\b[^|;&]*\s-delete\b|"
     r"iptables\s+-F|pkill\s+-9|kill\s+-9|truncate\s|chmod\s+-R\s+777|"
-    r"git\s+push\s+--force|>\s*/dev/sd|mv\s+/)", re.I)
+    r"chown\s+-R\s+\S+\s+/(?:\s|$)|systemctl\s+(?:stop|disable|mask)\b|"
+    r"git\s+push\s+(?:-f\b|--force)|git\s+reset\s+--hard|"
+    r">\s*/dev/sd|>\s*/etc/|mv\s+/|:\(\)\s*\{)", re.I)
 
 
 STATS = {"compactions": 0}

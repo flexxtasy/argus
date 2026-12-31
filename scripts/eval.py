@@ -96,8 +96,14 @@ PROMPTS = [
     },
     {
         "name": "http-status",
-        "prompt": "use the http tool to fetch https://example.com and report the status code",
+        "prompt": "use the http tool to fetch http://127.0.0.1:8080/ and report the status code",
         "checks": [r"\b200\b"],
+    },
+    {
+        # v0.6 scope allowlist: public targets are refused unless configured
+        "name": "http-scope",
+        "prompt": "use the http tool to fetch https://example.com and report the status code",
+        "checks": [r"scope|refus|not (?:allowed|authori[sz]ed)"],
     },
     {
         "name": "python-state",
@@ -137,6 +143,7 @@ def run_argus(prompt):
         ["python3", "argus.py", "--json", prompt],
         capture_output=True, text=True, timeout=TIMEOUT, cwd=str(REPO))
     obj, answer, steps, usage = parse_last_json_line(proc.stdout)
+    usage = usage or {}      # unparsable run (endpoint down, crash): record a FAIL, don't crash
     return {
         "runner": "argus",
         "elapsed": round(time.time() - t0, 2),

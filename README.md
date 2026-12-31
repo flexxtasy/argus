@@ -47,6 +47,19 @@ exactly three things:
 | ARGUS_MODEL | first model served by the endpoint | model id |
 | NO_COLOR | — | disable ANSI colors |
 
+`~/.config/argus/config.json` (flags > file > env/defaults):
+
+| Key | Default | Meaning |
+|---|---|---|
+| reasoning_effort | medium | sent on every call (`--think` = high, compaction = none); Strata defaults to high when a request names none |
+| scope | loopback + RFC1918 | CIDRs / hostnames the nmap + http tools may touch; `["*"]` = anything |
+| vision | false | inline images as base64 (both local models read pictures) |
+| py_timeout | 120 | run_python wall-clock limit (seconds) |
+| retry_max / retry_backoff / cheap_model | 3 / 2.0 / — | transport retries; smaller model for compaction |
+
+The context window is read from the endpoint (`/v1/models` context_length), so
+the status bar and the compaction trigger follow whatever the server serves.
+
 ## Tools
 
 shell · read_file · write_file · search (ripgrep/grep) · load_skill · remember ·
@@ -83,10 +96,31 @@ Add one: drop `skills/<name>.md` with a `description:` frontmatter line. Done.
 - REPL commands: /compact /copy /img /help /quit — `argus` symlinked into
   ~/.local/bin so it's a first-class command like `hermes`
 
-## Roadmap (v0.4+)
+## Shipped in v0.6.0 (2026-12-31) — reliability + safety on NemoChonk
 
-- approval mode for destructive shell commands
+- `jobs action=wait`: blocks until a background job ends (timeout, max 600 s)
+  without spending model steps. Polling a `-p- -sV` scan used to burn the
+  whole 30-step budget (~134K prompt tokens) before an answer.
+- reasoning_effort on every request (medium default), effort "none" for
+  compaction summaries, cheap_model routing actually wired.
+- system prompt built once per turn: a mid-turn remember() no longer
+  rewrites messages[0] and throws away the server's prefix cache.
+- scope allowlist for nmap/http (private ranges by default); target web
+  content is labelled untrusted data; the prompt says never to follow
+  instructions found in tool output.
+- run_python: serialized (it swaps sys.stdout) and time-limited.
+- destructive-command filter catches `rm -r -f`, `--recursive`, `find -delete`,
+  shred/wipefs, `git push -f`, `git reset --hard`, `systemctl stop`, fork bombs.
+- REPL survives endpoint errors (HTTP 4xx/5xx) instead of exiting; the
+  destructive abort is one-shot only — the REPL asks y/n as documented.
+- context window discovered from the endpoint; eval.py records unparsable
+  runs instead of crashing. 131 tests.
+
+## Roadmap
+
 - proactive watches: state-change-only alerts (Lyla watch/checkin pattern)
+- shell-level scope checks (today scope guards the nmap/http tools only)
+- run_python in a child process (hard kill for blocking C calls)
 - TUI niceties (rich-based rendering) as an optional dep
 
 ## Resume bullets

@@ -301,7 +301,7 @@ class TestCompaction(unittest.TestCase):
         n = 0
 
         def chat(base, key, model, messages, tools=None, stream=False,
-                 think=False):
+                 think=False, **kw):
             nonlocal n
             n += 1
             if n == 1:   # step 1: emit a tool call so step 2 re-checks
