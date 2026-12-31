@@ -58,7 +58,12 @@ def quote_problem(rec: dict, quote: str, target: str, written=()) -> str:
         return "that text comes from a file you wrote yourself"
     if rec["tool"] in ("nmap", "http"):
         where = norm(json.dumps(args, ensure_ascii=False) + " " + rec["output"]).lower()
-        t = re.escape(norm(target).lower())
+        host, port = norm(target).lower(), re.fullmatch(r"([^:/\s]+):(\d+)", norm(target))
+        if port and rec["tool"] == "nmap":      # "10.0.0.5:22": check both halves
+            host = port.group(1).lower()
+            if not re.search(rf"(?<!\d){port.group(2)}/(?:tcp|udp)\b", q):
+                return f"quote is not about port {port.group(2)}"
+        t = re.escape(host)
         if not re.search(rf"(?<![\w.]){t}(?![\w]|\.\w)", where):
             return f"{rec['id']} never touched {target}"
     return ""

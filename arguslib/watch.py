@@ -16,6 +16,9 @@ import arguslib.state as S
 from arguslib.tools import _scope_refusal, in_scope
 
 
+ALL_PORTS = "1-65535"
+
+
 class WatchError(Exception):
     pass
 
@@ -57,6 +60,8 @@ def scan(target: str, ports=None, services=False, timeout=1800) -> dict:
     single = "/" not in target and not re.search(r"\d-\d+$", target)
     cmd = ["nmap", "-oX", "-"] + (["-Pn"] if single else [])
     cmd += (["-sV", "--version-light"] if services else [])
+    if ports == ALL_PORTS:          # firewalled hosts take ages at default speed
+        cmd += ["-T4", "--min-rate", "1500", "--max-retries", "2"]
     cmd += (["-p", ports] if ports else []) + [target]
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
@@ -130,10 +135,11 @@ def check(target, ports=None, services=False, accept=False) -> dict:
         if not now:
             raise WatchError("no open ports seen, refusing to save an empty baseline")
         _save(path, target, ports, services, now)
-        return {"status": "baseline", "changes": [], "hosts": now, "since": None}
+        return {"status": "baseline", "changes": [], "hosts": now, "since": None,
+                "ports": ports}
     changes = diff(base["hosts"], now)
     if changes:                     # one lost packet is not news: look twice
         again = diff(base["hosts"], scan(target, ports, services))
         changes = [c for c in changes if c in again]
     return {"status": "changed" if changes else "quiet", "changes": changes,
-            "hosts": now, "since": base["ts"]}
+            "hosts": now, "since": base["ts"], "ports": ports}

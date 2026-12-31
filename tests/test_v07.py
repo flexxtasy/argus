@@ -70,6 +70,12 @@ class TestLedger(Tmp):
         led.observe("nmap", {"target": "10.0.0.50"}, SCAN)
         self.assertIn("never touched", led.file_finding(finding()))
 
+    def test_host_and_port_target(self):
+        led = self.led()
+        self.assertIn("ACCEPTED", led.file_finding(finding(target="10.0.0.5:22")))
+        self.assertIn("not about port", led.file_finding(finding(target="10.0.0.5:80")))
+        self.assertIn("never touched", led.file_finding(finding(target="10.0.0.6:22")))
+
     def test_self_written_text_is_not_evidence(self):
         led = EV.Ledger(self.path)
         led.observe("shell", {"command": "echo '22/tcp open ssh'"}, "22/tcp open ssh")
@@ -220,6 +226,10 @@ class TestWatch(Tmp):
         with self.assertRaises(W.WatchError):
             self.run_scans(self.A, ports="1-10")
 
+    def test_all_ports_is_remembered(self):
+        self.run_scans(self.A, ports=W.ALL_PORTS)
+        self.assertEqual(self.run_scans(self.A)["ports"], W.ALL_PORTS)
+
     def test_scope_and_option_injection(self):
         for t in ("8.8.8.8", "-iL/etc/passwd"):
             with self.assertRaises(W.WatchError):
@@ -244,6 +254,15 @@ class TestWatch(Tmp):
 
 
 class TestSafety(Tmp):
+    def test_partial_scan_says_so(self):
+        done = mock.Mock(stdout=SCAN, stderr="", returncode=0)
+        with mock.patch.object(tools.shutil, "which", return_value="/nmap"), \
+             mock.patch.object(tools.subprocess, "run", return_value=done):
+            for extra, partial in (({}, True), ({"profile": "service"}, True),
+                                   ({"ports": "22"}, False), ({"profile": "full"}, False)):
+                out = tools.t_nmap({"target": "127.0.0.1", **extra})
+                self.assertEqual("[coverage:" in out, partial, extra)
+
     def test_search_pattern_is_never_shell(self):
         f = self.dir / "pwned"
         (self.dir / "a.txt").write_text("hello world\n")

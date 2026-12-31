@@ -340,7 +340,11 @@ def t_nmap(a: dict) -> str:
     except subprocess.TimeoutExpired:
         return f"(nmap timed out after {timeout}s)"
     out = (p.stdout or "") + (("\n[stderr]\n" + p.stderr) if p.stderr else "")
-    return trunc(out or f"(exit {p.returncode}, no output)")
+    out = trunc(out or f"(exit {p.returncode}, no output)")
+    if not a.get("ports") and "-p-" not in flags and "-sn" not in flags:
+        out += (f"\n[coverage: only the {'100 most common UDP' if '-sU' in flags else '1000 most common TCP'} "
+                "ports were checked. Say so, or use profile=full.]")
+    return out
 
 
 def t_http(a: dict) -> str:

@@ -40,6 +40,7 @@ git clone https://github.com/flexxtasy/argus && cd argus
 python3 argus.py watch 192.168.1.10            # first run saves the baseline
 python3 argus.py watch 192.168.1.10            # later runs report changes
 python3 argus.py watch 192.168.1.10 --accept   # the change was expected
+python3 argus.py watch 192.168.1.10 --all-ports --accept   # cover every port
 
 # With a model
 export ARGUS_BASE_URL=http://localhost:8080/v1
@@ -67,6 +68,8 @@ nmap / http / shell output ──> ledger (E1, E2, ...) ──> model reads it
 
 ## Limits
 
+- By default only the 1000 most common TCP ports are checked. Use `--all-ports`
+  for the rest.
 - A matched quote proves the text was seen. It does not prove the severity or
   the suggested fix is right. Review those yourself.
 - The hash chain exposes edits to a ledger. It cannot stop someone who can
@@ -100,5 +103,5 @@ lazy-loaded skills, context compaction, retry with backoff, and an eval harness.
 python3 -m unittest discover -s tests
 ```
 
-163 tests, no network or model needed. Many of them try to cheat the evidence
+166 tests, no network or model needed. Many of them try to cheat the evidence
 check: fake quotes, the wrong host, edited ledgers, self-printed proof.

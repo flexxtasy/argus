@@ -96,7 +96,7 @@ def set_context_window(n) -> None:
         COMPACT_TOKENS = min(120_000, int(n * 0.85))
 
 
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 
 
 REASONING_EFFORT = "medium"   # sent on every call (config: reasoning_effort; --think = high)

@@ -52,6 +52,8 @@ def cmd_watch(argv) -> int:
         epilog="exit codes: 0 no change, 3 changed, 1 error")
     ap.add_argument("target", help="IP, CIDR or hostname inside your scope")
     ap.add_argument("--ports", help="nmap port list (default: top 1000)")
+    ap.add_argument("--all-ports", action="store_const", const=W.ALL_PORTS,
+                    dest="ports", help="all 65535 TCP ports (can take a few minutes per host)")
     ap.add_argument("--services", action="store_true",
                     help="also track service versions (slower)")
     ap.add_argument("--accept", action="store_true",
@@ -76,6 +78,8 @@ def cmd_watch(argv) -> int:
     elif r["status"] == "baseline":
         n = sum(len(p) for p in r["hosts"].values())
         print(f"◉ baseline saved: {a.target}, {len(r['hosts'])} host(s), {n} open port(s)")
+        if not r["ports"]:
+            print("  covers the 1000 most common ports; --all-ports --accept covers every port")
     elif r["status"] == "quiet":
         print(f"◉ {a.target}: nothing changed since {r['since']}")
     else:
