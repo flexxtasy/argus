@@ -13,3 +13,6 @@ watch/
 reports/
 bench/
 eval/results.jsonl
+
+# sparring rounds: sealed answers and your scores
+spar/

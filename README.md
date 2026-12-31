@@ -1,6 +1,6 @@
 # Argus
 
-**A network watchman that has to show its evidence.**
+**A security agent that has to show its evidence, and a sparring partner that trains you to find it.**
 
 ![Argus finding a new open port, proving it, and confirming the fix](assets/demo.svg)
 
@@ -11,6 +11,61 @@ it can only prove what a tool really printed.**
 
 It is written from scratch in Python with no dependencies, and runs on local
 models through any OpenAI-compatible endpoint.
+
+## Sparring: Argus attacks, you defend
+
+`argus spar` turns Argus into a training partner for blue-team practice.
+
+1. **Argus attacks in secret.** At a random moment it runs one realistic attack
+   on a small practice box that reports to your Wazuh: SSH password guessing, a
+   backdoor account, cron persistence, an SSH key backdoor or a web attack.
+   Sometimes nothing happens at all, so you also learn to say "all clear."
+2. **The answer is sealed.** The whole plan is written down and its SHA-256 is
+   shown to you before anything happens, so Argus cannot change the answer
+   after you reply.
+3. **You hunt** in Wazuh and the logs, then run `argus spar answer`.
+4. **Ordinary code grades you** against the sealed plan: what happened, when,
+   and one detail. It shows the exact log line you could have found and every
+   Wazuh finding raised in that window. If Wazuh raised nothing, that is a
+   detection gap worth a rule.
+5. **It adapts.** Drills you miss come up more often; drills you ace get quieter
+   and buried in more harmless noise. `argus spar stats` tracks your average,
+   catch rate and time to detect.
+
+```sh
+argus spar start --within 30m      # something happens before the window closes
+argus spar answer                  # say what you found, get graded
+argus spar answer --coach          # plus three AI tips (labelled as opinion)
+argus spar stats
+```
+
+Every drill is a fixed, tested template. The AI never writes attacks. Drills
+only touch the container labelled `argus.range=1`, check before changing
+anything, and undo themselves after grading. The cron payloads point at
+`203.0.113.7`, a documentation address that never routes anywhere.
+
+Setup needs Docker and a Wazuh 5 manager. The range keeps its Wazuh identity in
+a volume, so the token is needed once:
+
+```sh
+argus spar setup --agent-deb wazuh-agent_5.0.0_amd64.deb --token "$TOKEN"
+```
+
+Mint the token from your manager for the address `wazuh.manager` (it must be in
+the manager certificate). To read findings, point `spar` in
+`~/.config/argus/config.json` at the indexer container and your credentials file:
+
+```json
+{"spar": {"wazuh_indexer_container": "single-node-wazuh.indexer",
+          "wazuh_credentials": "~/wazuh-docker/single-node/config/credentials/indexer.env"}}
+```
+
+The password is read from that file and passed on stdin, never on a command
+line. Wazuh can take about 1.5 minutes to index login alerts, so if you answer
+very quickly Argus waits before it calls anything a gap.
+
+The seal stops Argus from changing the answer. It cannot stop you from opening
+`spar/rounds/` early; that only cheats yourself.
 
 ## What makes it different
 

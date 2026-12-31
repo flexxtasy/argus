@@ -534,7 +534,7 @@ def main():
         sys.exit(run_command(sys.argv[1:]))
     ap = argparse.ArgumentParser(
         prog="argus", description="Argus: the watchman that shows its evidence",
-        epilog="commands: argus watch TARGET | report | verify | recheck "
+        epilog="commands: argus spar start|answer|stats | watch TARGET | report | verify | recheck "
                "(add -h to each for help)")
     ap.add_argument("prompt", nargs="?", help="one-shot prompt; omit for REPL")
     ap.add_argument("--continue", dest="cont", action="store_true",
