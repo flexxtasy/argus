@@ -28,8 +28,9 @@ models through any OpenAI-compatible endpoint.
    and one detail. It shows the exact log line you could have found and every
    Wazuh finding raised in that window. If Wazuh raised nothing, that is a
    detection gap worth a rule.
-5. **It adapts.** Drills you miss come up more often; drills you ace get quieter
-   and buried in more harmless noise. `argus spar stats` tracks your average,
+5. **It adapts.** You meet every drill once before any repeats, and never the
+   same drill twice in a row. After that, drills you miss come up more often;
+   drills you ace get quieter and buried in more harmless noise. `argus spar stats` tracks your average,
    catch rate and time to detect.
 
 ```sh
@@ -39,8 +40,19 @@ argus spar answer --coach          # plus three AI tips (labelled as opinion)
 argus spar stats
 ```
 
-Every drill is a fixed, tested template. The AI never writes attacks. Drills
-only touch the container labelled `argus.range=1`, check before changing
+### Where the AI is, and where it is not
+
+| Part | Done by | Why |
+|---|---|---|
+| Choosing and running the attack | Fixed, tested scripts | An AI inventing attacks could break things or go out of bounds |
+| Sealing the answer | SHA-256 of the plan | Proves the answer was fixed before you replied |
+| Grading | Ordinary code against the sealed plan | Grades must be predictable, and an AI can be wrong or argued with |
+| Coaching (`--coach`) | Your local LLM | Tips on where to look next time, labelled as AI opinion |
+| `argus` agent mode | Your local LLM, with tool use | Investigates, runs tools, writes findings that code checks against real output |
+
+In short: the AI coaches, but it never attacks and never grades.
+
+Drills only touch the container labelled `argus.range=1`, check before changing
 anything, and undo themselves after grading. The cron payloads point at
 `203.0.113.7`, a documentation address that never routes anywhere.
 
