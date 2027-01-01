@@ -259,15 +259,24 @@ def next_level(level, recent) -> int:
 
 
 def choose(rng, hs=None) -> tuple:
+    """Pick the next drill: every drill once first, never the same one twice
+    in a row, then weak spots more often."""
+    hs = history() if hs is None else hs
     table = skill_table(hs)
-    graded = sum(len(t["scores"]) for t in table.values())
-    if graded >= 3 and rng.random() < 0.1:
+    graded = [h["drill"] for h in hs if h["event"] == "graded"]
+    if len(graded) >= 3 and rng.random() < 0.1:
         return "none", 1
+    last = next((d for d in reversed(graded) if d in DRILLS), None)
+    pool = [d for d in DRILLS if d != last] or list(DRILLS)
+    untried = [d for d in pool if not table[d]["scores"]]
+    if untried:
+        d = rng.choice(untried)
+        return d, table[d]["level"]
     weights = []
-    for d in DRILLS:
+    for d in pool:
         sc = table[d]["scores"][-3:]
-        weights.append(3.0 if not sc else 1.0 + (100 - sum(sc) / len(sc)) / 25)
-    d = rng.choices(DRILLS, weights)[0]
+        weights.append(1.0 + (100 - sum(sc) / len(sc)) / 25)
+    d = rng.choices(pool, weights)[0]
     return d, table[d]["level"]
 
 

@@ -217,6 +217,22 @@ class TestChoose(unittest.TestCase):
         self.assertGreater(picks.count("web"), 2 * picks.count("cron"))
         self.assertGreater(picks.count("none"), 0)
 
+    def test_every_drill_before_any_repeat(self):
+        rng = random.Random(3)
+        hs, seen = [], []
+        for _ in range(len(SP.DRILLS)):
+            d = SP.choose(rng, hs)[0]
+            seen.append(d)
+            hs.append({"event": "graded", "drill": d, "score": 10, "next_level": 1})
+        self.assertEqual(sorted(seen), sorted(SP.DRILLS))
+
+    def test_never_the_same_drill_twice_in_a_row(self):
+        hs = [{"event": "graded", "drill": d, "score": 100, "next_level": 1}
+              for d in SP.DRILLS if d != "ssh-key"]
+        hs.append({"event": "graded", "drill": "ssh-key", "score": 0, "next_level": 1})
+        rng = random.Random(9)
+        self.assertNotIn("ssh-key", {SP.choose(rng, hs)[0] for _ in range(500)})
+
     def test_new_player_gets_no_quiet_rounds(self):
         rng = random.Random(1)
         self.assertNotIn("none", {SP.choose(rng, [])[0] for _ in range(500)})
