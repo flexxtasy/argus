@@ -172,5 +172,5 @@ lazy-loaded skills, context compaction, retry with backoff, and an eval harness.
 python3 -m unittest discover -s tests
 ```
 
-166 tests, no network or model needed. Many of them try to cheat the evidence
+200 tests, no network, Docker or model needed. Many of them try to cheat the evidence
 check: fake quotes, the wrong host, edited ledgers, self-printed proof.
