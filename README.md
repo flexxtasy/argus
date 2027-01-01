@@ -83,6 +83,8 @@ The seal stops Argus from changing the answer. It cannot stop you from opening
 
 ![Argus watch finding a new open port, proving it, and confirming the fix](assets/demo-watch.svg)
 
+Demo video: [argus-watch.mp4](assets/demo-watch.mp4)
+
 **Findings need proof.** Each observing tool call is saved to a hash-chained
 ledger as `E1`, `E2`, and so on. To file a finding, the model must cite one and
 quote it. Ordinary code, not the model, checks that quote. An invented quote,
